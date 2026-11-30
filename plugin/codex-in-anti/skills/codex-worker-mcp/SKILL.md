@@ -17,7 +17,7 @@ Use the `codex_worker` MCP App tools when delegating bounded execution tasks to 
    - Antigravity designs the task, inspects diffs, performs Code Review, and verifies tests/checks before reporting completion.
    - Codex CLI acts strictly as a whitelist-isolated, bounded execution worker.
 2. **Always pair `start_codex_task` + `wait_codex_task`**:
-   - First call `start_codex_task` with `prompt`, `cwd`, and optional `mode` (`write` | `read-only`), `worktree`, `persist` (defaults to `true`), or `session_id` (to resume a persisted session). Note: `start_codex_task` is locked server-side to effort `high` (using the model configured in `worker.config.toml` / `config.toml`) with `timeout=1200s`, so omit `model` and `effort`.
+   - First call `start_codex_task` with `prompt`, `cwd`, and optional `mode` (`write` | `read-only`), `worktree`, `persist` (defaults to `true`), or `session_id` (to resume a persisted session). Note: `start_codex_task` reads `model` and `effort` dynamically from `~/.codex/config.toml` (with optional override in `worker.config.toml`) and sets `timeout=1200s`, so omit `model` and `effort`.
    - `start_codex_task` returns immediately (~50ms) with a `run_id` and mounts the live inline process viewer in the conversation.
    - Immediately call `wait_codex_task(run_id=...)` to wait for completion and receive the structured handoff JSON (`ok`, `status`, `session_id`, `changed_files`, `result`, `usage`, `worktree`, `log_file`).
 3. **Reuse `session_id` for Prompt Cache Efficiency**:

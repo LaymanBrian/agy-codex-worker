@@ -85,7 +85,7 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 ### 5. Tuning Model, Config Mode, and Scope
 - Switch config isolation mode: `--config-mode isolated|profile|inherit` (default: `isolated`)
 - Switch model: `-m <model_name>`
-- Adjust reasoning effort: `--effort low|medium|high|xhigh` (default from `worker.config.toml`: `high`)
+- Adjust reasoning effort: `--effort low|medium|high|xhigh` (default inherited from `~/.codex/config.toml` / `worker.config.toml`)
 - Grant extra writable directory: `--add-dir <dir>`
 - Suppress live stderr milestones: `--quiet`
 - Disable syncing CLI progress to the MCP panel: `--no-panel-sync`

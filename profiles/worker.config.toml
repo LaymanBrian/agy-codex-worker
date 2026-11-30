@@ -10,14 +10,15 @@
 #   `~/.codex/config.toml` and relies on the explicit disable blocks below.
 
 personality = "pragmatic"
-model_reasoning_effort = "high"
+# Inherit model_reasoning_effort from ~/.codex/config.toml by default; uncomment to pin.
+# model_reasoning_effort = "high"
 approval_policy = "never"
 sandbox_mode = "workspace-write"
 suppress_unstable_features_warning = true
 notify = []
 tool_output_token_limit = 10000
 
-# Optional: pin a dedicated model or provider for worker runs.
+# Optional: pin a dedicated model or provider for worker runs (otherwise inherited from ~/.codex/config.toml).
 # model = "gpt-6.1-terra"
 # model_provider = "openai"
 

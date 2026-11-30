@@ -342,6 +342,7 @@ def collect_isolated_overrides(
 
     meta = {
         "model": overrides.get("model"),
+        "model_reasoning_effort": overrides.get("model_reasoning_effort"),
         "model_provider": active_provider,
         "provider_keys": provider_keys,
         "env_set_keys": env_policy_keys,
@@ -1203,6 +1204,14 @@ def main() -> int:
         args.model
         or (isolated_meta.get("model") if isinstance(isolated_meta.get("model"), str) else None)
     )
+    fallback_effort = (
+        args.effort
+        or (
+            isolated_meta.get("model_reasoning_effort")
+            if isinstance(isolated_meta.get("model_reasoning_effort"), str)
+            else None
+        )
+    )
     panel_meta: dict[str, Any] | None = None
     if args.subcommand in ("exec", "resume") and not args.no_panel_sync:
         panel_meta = {
@@ -1211,7 +1220,7 @@ def main() -> int:
             "mode": args.mode,
             "config_mode": effective_config_mode,
             "model": fallback_model,
-            "effort": args.effort,
+            "effort": fallback_effort,
             "prompt": prompt_text,
             "worktree": worktree_info,
             "started_at": time.time(),

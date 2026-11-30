@@ -40,7 +40,7 @@ Use this workflow to split responsibilities across three roles so Codex handles 
      - `prompt`: Clear bounded task with Goal, Scope, Constraints, and Sandbox Boundary Note.
      - `cwd`: Absolute workspace path.
      - `mode`: `"write"` for coding tasks (`workspace-write`), `"read-only"` for analysis tasks.
-     - Optional: `worktree` (for parallel/clean-tree isolation), `persist` (defaults to `true`), `session_id` (reuse across related turns/follow-ups/timeout recovery to preserve prompt cache). Note: `start_codex_task` is locked server-side to effort `high` (using the model configured in `worker.config.toml` / `config.toml`) with `timeout=1200s`, so omit `model` and `effort`.
+     - Optional: `worktree` (for parallel/clean-tree isolation), `persist` (defaults to `true`), `session_id` (reuse across related turns/follow-ups/timeout recovery to preserve prompt cache). Note: `start_codex_task` reads `model` and `effort` dynamically from `~/.codex/config.toml` (with optional override in `worker.config.toml`) and sets `timeout=1200s`, so omit `model` and `effort`.
    - Immediately call `wait_codex_task(run_id=...)` to wait for completion and collect `ok`, `session_id`, `changed_files`, `result`, `usage`, and `log_file`.
 3. **Prompt cache & session reuse**:
    - Prefer passing the previous `session_id` when continuing work on the same files/iteration (or recovering from a timeout) while keeping `mode` and `cwd` consistent; avoid spawning multiple cold sessions that each re-read the same codebase files.

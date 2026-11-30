@@ -234,11 +234,12 @@ class RunManager:
         if requested_config_mode not in ("isolated", "profile", "inherit"):
             raise ValueError("'config_mode' must be 'isolated', 'profile', or 'inherit'.")
 
-        model = params.get("model")
-        model_str = str(model).strip() if isinstance(model, str) and model.strip() else None
-        # Locked to high so calling agents cannot accidentally override effort (e.g., to "medium").
+        # Always follow ~/.codex/config.toml (with optional worker.config.toml override);
+        # ignore caller-passed model/effort so agents cannot accidentally downgrade or pin stale models.
+        _ = params.get("model")
         _ = params.get("effort")
-        effort_str = "high"
+        model_str = None
+        effort_str = None
         persist = bool(params.get("persist", True))
         resume_sid = params.get("session_id")
         resume_sid_str = (
@@ -308,6 +309,14 @@ class RunManager:
                 else None
             )
         )
+        resolved_effort = (
+            effort_str
+            or (
+                isolated_meta.get("model_reasoning_effort")
+                if isinstance(isolated_meta.get("model_reasoning_effort"), str)
+                else None
+            )
+        )
 
         state = RunState(
             run_id=run_id,
@@ -315,7 +324,7 @@ class RunManager:
             mode=mode,
             config_mode=effective_config_mode,
             model=resolved_model,
-            effort=effort_str,
+            effort=resolved_effort,
             prompt=prompt,
             persist=persist,
             resume_session_id=resume_sid_str,
@@ -714,12 +723,14 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "default": "isolated",
                     "description": "Config isolation mode (default: isolated whitelist).",
                 },
-                "model": {"type": "string", "description": "Optional Codex model override."},
+                "model": {
+                    "type": "string",
+                    "description": "Ignored server-side; model is read dynamically from ~/.codex/config.toml (or worker.config.toml).",
+                },
                 "effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "xhigh"],
-                    "default": "high",
-                    "description": "Locked server-side to 'high' (any passed value is overridden to 'high').",
+                    "description": "Ignored server-side; reasoning effort is read dynamically from ~/.codex/config.toml (or worker.config.toml).",
                 },
                 "worktree": {
                     "type": "string",
