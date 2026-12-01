@@ -1069,8 +1069,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "name": "apply_codex_update",
         "title": "Update Codex Worker",
         "description": (
-            "App-only tool: fast-forward pull the local codex-worker source repository and "
-            "reinstall the plugin when clean."
+            "App-only tool: update and reinstall codex-worker (fast-forward pull from the local "
+            "Git repo when writable, or download the latest GitHub archive automatically)."
         ),
         "inputSchema": {
             "type": "object",

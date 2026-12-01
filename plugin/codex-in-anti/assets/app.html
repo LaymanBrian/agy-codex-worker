@@ -766,16 +766,21 @@ function renderUpdatePanel() {
     if (info.compare_url) {
       compare = `<button class="icon-btn" data-open-url="${ie(info.compare_url)}">GitHub 对比</button>`;
     }
-    if (info.update_available) {
-      apply = `<button class="update-btn" id="apply-update-btn"${!info.can_auto_update || updateApplying ? " disabled" : ""}${info.can_auto_update ? "" : ' title="未检测到本地可写 Git 源码目录"'}>${updateApplying ? "更新中…" : "立即更新"}</button>`;
+    const localUnknown = !info.local_commit;
+    if (info.ok && (info.update_available || localUnknown)) {
+      const tip = info.can_auto_update
+        ? (info.update_mode === "git" ? "通过本地 Git 仓库拉取并重装" : "直接从 GitHub 下载最新版覆盖安装")
+        : "无法自动更新，请手动从 GitHub 重新安装";
+      apply = `<button class="update-btn" id="apply-update-btn"${!info.can_auto_update || updateApplying ? " disabled" : ""} title="${tip}">${updateApplying ? "更新中…" : "立即更新"}</button>`;
     }
     const local = info.local_short_commit || "unknown";
     const remote = info.remote_short_commit || "unknown";
     const behind = typeof info.commits_behind === "number" ? ` (+${info.commits_behind})` : "";
     const message = !info.ok ? `检查失败：${info.error || "unknown"}`
       : info.update_available ? `发现新版本${behind}：${local} → ${remote}`
+      : localUnknown ? `本地版本未知（远端最新：${remote}），可点击立即更新同步`
       : `已是最新版本（${local}）`;
-    const tone = !info.ok ? "status-error" : info.update_available ? "is-available" : "status-done";
+    const tone = !info.ok ? "status-error" : (info.update_available || localUnknown) ? "is-available" : "status-done";
     status = `<div class="update-status ${tone}" role="status">${ie(message)}</div>`;
     if (Array.isArray(info.recent_commits) && info.recent_commits.length) {
       commits = `<ul class="update-commits">${info.recent_commits.slice(0, 5).map(commit =>

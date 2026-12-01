@@ -170,17 +170,42 @@ def _run_git_text(repo_root: Path, args: list[str]) -> str | None:
     return None
 
 
-def collect_install_meta(repo_root: Path) -> dict[str, object]:
+def collect_install_meta(
+    repo_root: Path,
+    *,
+    plugins_dir: Path | None = None,
+    skills_dir: Path | None = None,
+) -> dict[str, object]:
     """Capture Git origin, branch, commit, and source path metadata at install time."""
-    commit = _run_git_text(repo_root, ["rev-parse", "HEAD"])
-    short_commit = _run_git_text(repo_root, ["rev-parse", "--short", "HEAD"])
-    branch = _run_git_text(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    env_repo = (os.environ.get("CODEX_WORKER_INSTALL_REPO") or "").strip() or None
+    env_branch = (os.environ.get("CODEX_WORKER_INSTALL_BRANCH") or "").strip() or None
+    env_commit = (os.environ.get("CODEX_WORKER_INSTALL_COMMIT") or "").strip() or None
+    env_method = (os.environ.get("CODEX_WORKER_INSTALL_METHOD") or "").strip() or None
+    has_env_source = "CODEX_WORKER_INSTALL_SOURCE_DIR" in os.environ
+    env_source = (os.environ.get("CODEX_WORKER_INSTALL_SOURCE_DIR") or "").strip() or None
+
+    git_commit = _run_git_text(repo_root, ["rev-parse", "HEAD"])
+    is_git = bool(git_commit)
+    commit = env_commit or git_commit
+    short_commit = (
+        commit[:7]
+        if env_commit
+        else (_run_git_text(repo_root, ["rev-parse", "--short", "HEAD"]) or (commit[:7] if commit else None))
+    )
+    branch = env_branch or _run_git_text(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
     if not branch or branch == "HEAD":
         branch = "main"
-    commit_date = _run_git_text(repo_root, ["log", "-1", "--format=%cI"])
-    commit_message = _run_git_text(repo_root, ["log", "-1", "--format=%s"])
-    remote_url = _run_git_text(repo_root, ["remote", "get-url", "origin"])
-    repo_slug = _parse_github_repo_slug(remote_url) or "LaymanBrian/agy-codex-worker"
+    commit_date = _run_git_text(repo_root, ["log", "-1", "--format=%cI"]) if is_git else None
+    commit_message = _run_git_text(repo_root, ["log", "-1", "--format=%s"]) if is_git else None
+    remote_url = _run_git_text(repo_root, ["remote", "get-url", "origin"]) if is_git else None
+    repo_slug = env_repo or _parse_github_repo_slug(remote_url) or "LaymanBrian/agy-codex-worker"
+    if has_env_source:
+        source_repo_dir: str | None = env_source
+    elif is_git:
+        source_repo_dir = str(repo_root)
+    else:
+        source_repo_dir = None
+    install_method = env_method or ("git" if is_git else "archive")
     return {
         "repo": repo_slug,
         "remote_url": remote_url,
@@ -189,12 +214,20 @@ def collect_install_meta(repo_root: Path) -> dict[str, object]:
         "short_commit": short_commit,
         "commit_date": commit_date,
         "commit_message": commit_message,
-        "source_repo_dir": str(repo_root),
+        "source_repo_dir": source_repo_dir,
+        "install_method": install_method,
+        "plugins_dir": str(plugins_dir) if plugins_dir is not None else None,
+        "skills_dir": str(skills_dir) if skills_dir is not None else None,
         "installed_at": time.time(),
     }
 
 
-def install_skill(repo_root: Path, skills_dir: Path) -> Path:
+def install_skill(
+    repo_root: Path,
+    skills_dir: Path,
+    *,
+    plugins_dir: Path | None = None,
+) -> Path:
     target_skill_dir = skills_dir / "codex-worker"
     target_scripts_dir = target_skill_dir / "scripts"
     target_resources_dir = target_skill_dir / "resources"
@@ -211,14 +244,24 @@ def install_skill(repo_root: Path, skills_dir: Path) -> Path:
         target_resources_dir / "handoff_schema.json",
     )
     (target_skill_dir / "install_meta.json").write_text(
-        json.dumps(collect_install_meta(repo_root), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            collect_install_meta(repo_root, plugins_dir=plugins_dir, skills_dir=skills_dir),
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     make_executable(dest_script)
     return dest_script
 
 
-def install_plugin(repo_root: Path, plugins_dir: Path) -> Path:
+def install_plugin(
+    repo_root: Path,
+    plugins_dir: Path,
+    *,
+    skills_dir: Path | None = None,
+) -> Path:
     src_plugin = repo_root / "plugin" / "codex-in-anti"
     target_plugin = plugins_dir / "codex-in-anti"
 
@@ -257,7 +300,12 @@ def install_plugin(repo_root: Path, plugins_dir: Path) -> Path:
     shutil.copy2(src_plugin / "server" / "codex_run.py", dest_codex_run)
     shutil.copy2(src_plugin / "server" / "handoff_schema.json", target_server / "handoff_schema.json")
     (target_plugin / "install_meta.json").write_text(
-        json.dumps(collect_install_meta(repo_root), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            collect_install_meta(repo_root, plugins_dir=plugins_dir, skills_dir=skills_dir),
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     make_executable(dest_mcp_server)
@@ -329,14 +377,18 @@ def main() -> int:
 
     if do_skill:
         print(f"[{step}/{total_steps}] Installing standalone skill to {skills_dir / 'codex-worker'}")
-        doctor_script = install_skill(repo_root, skills_dir)
+        doctor_script = install_skill(
+            repo_root, skills_dir, plugins_dir=plugins_dir if do_plugin else None
+        )
         step += 1
 
     if do_plugin:
         print(
             f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugins_dir / 'codex-in-anti'}"
         )
-        plugin_codex_run = install_plugin(repo_root, plugins_dir)
+        plugin_codex_run = install_plugin(
+            repo_root, plugins_dir, skills_dir=skills_dir if do_skill else None
+        )
         if not args.skip_reload:
             refresh_antigravity_mcp()
         if doctor_script is None:

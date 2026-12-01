@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1552,6 +1553,7 @@ def _fetch_github_latest_commit(
         "latest_commit_message": latest_msg or None,
         "latest_commit_date": latest_date or None,
         "commits_behind": None,
+        "compare_status": None,
         "recent_commits": [],
         "compare_url": str(data.get("html_url") or f"https://github.com/{repo}"),
         "method": "github_api",
@@ -1564,6 +1566,8 @@ def _fetch_github_latest_commit(
             ahead_by = cmp_data.get("ahead_by")
             if isinstance(ahead_by, int):
                 result["commits_behind"] = ahead_by
+            if isinstance(cmp_data.get("status"), str):
+                result["compare_status"] = cmp_data["status"]
             if isinstance(cmp_data.get("html_url"), str) and cmp_data["html_url"]:
                 result["compare_url"] = cmp_data["html_url"]
             raw_commits = cmp_data.get("commits")
@@ -1623,7 +1627,36 @@ def _can_auto_update_repo(source_repo_dir: str | None) -> bool:
     if not source_repo_dir:
         return False
     p = Path(source_repo_dir)
-    return p.is_dir() and (p / "install.py").is_file() and is_git_repo(p)
+    if not (p.is_dir() and (p / "install.py").is_file() and os.access(p, os.W_OK)):
+        return False
+    git_dir = p / ".git"
+    if git_dir.exists() and not os.access(git_dir, os.W_OK):
+        return False
+    return is_git_repo(p)
+
+
+def _is_valid_github_repo_slug(repo: str | None) -> bool:
+    return bool(repo and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo.strip()))
+
+
+def _resolve_update_mode(
+    source_repo_dir: str | None, repo: str | None, branch: str | None
+) -> str | None:
+    if _can_auto_update_repo(source_repo_dir):
+        return "git"
+    if _is_valid_github_repo_slug(repo) and isinstance(branch, str) and branch.strip():
+        return "github_archive"
+    return None
+
+
+def _build_update_command(
+    update_mode: str | None, source_repo_dir: str | None
+) -> str | None:
+    if update_mode == "git" and source_repo_dir:
+        return f"cd {shlex.quote(source_repo_dir)} && git pull --ff-only && python3 install.py"
+    if update_mode == "github_archive":
+        return f"python3 {shlex.quote(str(Path(__file__).resolve()))} update"
+    return None
 
 
 def check_github_update(
@@ -1660,12 +1693,9 @@ def check_github_update(
         if isinstance(meta.get("source_repo_dir"), str) and meta["source_repo_dir"]
         else None
     )
-    can_auto = _can_auto_update_repo(source_repo_dir)
-    update_cmd = (
-        f"cd {shlex.quote(source_repo_dir)} && git pull --ff-only && python3 install.py"
-        if source_repo_dir
-        else None
-    )
+    update_mode = _resolve_update_mode(source_repo_dir, target_repo, target_branch)
+    can_auto = update_mode is not None
+    update_cmd = _build_update_command(update_mode, source_repo_dir)
 
     cache_path = data_dir / UPDATE_CACHE_FILENAME
     if not force and cache_path.is_file():
@@ -1682,6 +1712,7 @@ def check_github_update(
             ):
                 cached["cached"] = True
                 cached["can_auto_update"] = can_auto
+                cached["update_mode"] = update_mode
                 cached["source_repo_dir"] = source_repo_dir
                 cached["update_command"] = update_cmd
                 return cached
@@ -1720,6 +1751,7 @@ def check_github_update(
                 "compare_url": f"https://github.com/{target_repo}",
                 "source_repo_dir": source_repo_dir,
                 "can_auto_update": can_auto,
+                "update_mode": update_mode,
                 "update_command": update_cmd,
                 "method": None,
                 "checked_at": time.time(),
@@ -1729,11 +1761,17 @@ def check_github_update(
 
     remote_commit = str(remote_info["remote_commit"])
     remote_short = str(remote_info["remote_short_commit"])
+    commits_behind = remote_info.get("commits_behind")
+    compare_status = remote_info.get("compare_status")
+    same_or_ahead = bool(
+        commits_behind == 0 and compare_status in ("identical", "behind")
+    )
     update_available = bool(
         local_commit
         and remote_commit
         and not remote_commit.startswith(local_commit)
         and not local_commit.startswith(remote_commit)
+        and not same_or_ahead
     )
     compare_url = remote_info.get("compare_url")
     if not compare_url:
@@ -1751,13 +1789,14 @@ def check_github_update(
         "local_short_commit": local_short,
         "remote_commit": remote_commit,
         "remote_short_commit": remote_short,
-        "commits_behind": remote_info.get("commits_behind"),
+        "commits_behind": commits_behind,
         "latest_commit_message": remote_info.get("latest_commit_message"),
         "latest_commit_date": remote_info.get("latest_commit_date"),
         "recent_commits": remote_info.get("recent_commits") or [],
         "compare_url": compare_url,
         "source_repo_dir": source_repo_dir,
         "can_auto_update": can_auto,
+        "update_mode": update_mode,
         "update_command": update_cmd,
         "method": remote_info.get("method"),
         "checked_at": time.time(),
@@ -1771,27 +1810,207 @@ def check_github_update(
     return result
 
 
+def _download_github_archive(
+    repo: str, ref: str, branch: str, dest_path: Path, timeout: int = 30
+) -> None:
+    headers = {"User-Agent": "codex-worker"}
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    urls = [
+        f"https://api.github.com/repos/{repo}/tarball/{ref}",
+        f"https://github.com/{repo}/archive/refs/heads/{branch}.tar.gz",
+    ]
+    last_exc: Exception | None = None
+    for url in urls:
+        req_headers = dict(headers)
+        if "api.github.com" in url:
+            req_headers["Accept"] = "application/vnd.github+json"
+        req = urllib.request.Request(url, headers=req_headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with dest_path.open("wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+            if dest_path.stat().st_size > 0:
+                return
+        except Exception as exc:
+            last_exc = exc
+    raise RuntimeError(f"Failed to download GitHub archive for {repo}@{branch}: {last_exc}")
+
+
+def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> tuple[Path, str | None]:
+    """Safely extract a GitHub .tar.gz archive and return (source_root, pax_commit_sha)."""
+    dest_resolved = dest_dir.resolve()
+    pax_commit: str | None = None
+    with tarfile.open(archive_path, "r:gz") as tf:
+        raw_comment = tf.pax_headers.get("comment") if isinstance(tf.pax_headers, dict) else None
+        if isinstance(raw_comment, str) and re.fullmatch(r"[0-9a-fA-F]{40}", raw_comment.strip()):
+            pax_commit = raw_comment.strip()
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev():
+                raise ValueError(f"Refusing unsafe archive member: {member.name}")
+            member_path = (dest_resolved / member.name).resolve()
+            if member_path != dest_resolved and dest_resolved not in member_path.parents:
+                raise ValueError(f"Archive path traversal detected: {member.name}")
+        for member in members:
+            tf.extract(member, path=dest_resolved)
+
+    roots = [child for child in dest_resolved.iterdir() if child.is_dir() and (child / "install.py").is_file()]
+    if len(roots) == 1:
+        return roots[0], pax_commit
+    if (dest_resolved / "install.py").is_file():
+        return dest_resolved, pax_commit
+    raise RuntimeError("Downloaded archive does not contain install.py.")
+
+
+def _infer_install_args(meta: dict[str, Any], install_base_dir: Path | None) -> list[str]:
+    args: list[str] = []
+    plugins_dir = meta.get("plugins_dir")
+    skills_dir = meta.get("skills_dir")
+
+    if not plugins_dir and install_base_dir is not None and install_base_dir.name == "codex-in-anti":
+        plugins_dir = str(install_base_dir.parent)
+    if not skills_dir and install_base_dir is not None and install_base_dir.name == "codex-worker":
+        skills_dir = str(install_base_dir.parent)
+
+    if isinstance(plugins_dir, str) and plugins_dir.strip():
+        args.extend(["--plugins-dir", plugins_dir.strip()])
+    if isinstance(skills_dir, str) and skills_dir.strip():
+        args.extend(["--skills-dir", skills_dir.strip()])
+    return args
+
+
+def _apply_github_archive_update(
+    data_dir: Path,
+    meta: dict[str, Any],
+    *,
+    target_repo: str,
+    target_branch: str,
+    install_base_dir: Path | None = None,
+    skip_reload: bool = False,
+) -> dict[str, Any]:
+    """Download latest tarball from GitHub and run install.py without needing a local Git repo."""
+    if not _is_valid_github_repo_slug(target_repo):
+        return {"ok": False, "error": f"Invalid GitHub repository slug: {target_repo}"}
+
+    before_full = meta.get("commit") if isinstance(meta.get("commit"), str) else None
+    before_commit = (
+        meta.get("short_commit")
+        if isinstance(meta.get("short_commit"), str)
+        else (before_full[:7] if before_full else None)
+    )
+
+    remote_full: str | None = None
+    try:
+        latest = _fetch_github_latest_commit(target_repo, target_branch, before_full)
+        remote_full = str(latest.get("remote_commit") or "").strip() or None
+    except Exception:
+        remote_full = None
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="codex-worker-update-"))
+    try:
+        archive_path = tmp_dir / "repo.tar.gz"
+        ref = remote_full or target_branch
+        _download_github_archive(target_repo, ref, target_branch, archive_path, timeout=30)
+        extracted_root, pax_commit = _safe_extract_tar_gz(archive_path, tmp_dir / "src")
+        after_full = remote_full or pax_commit
+        after_commit = after_full[:7] if after_full else None
+
+        install_cmd = [
+            sys.executable,
+            str(extracted_root / "install.py"),
+            "--skip-doctor",
+            *_infer_install_args(meta, install_base_dir),
+        ]
+        if skip_reload:
+            install_cmd.append("--skip-reload")
+
+        env = os.environ.copy()
+        env["CODEX_WORKER_INSTALL_REPO"] = target_repo
+        env["CODEX_WORKER_INSTALL_BRANCH"] = target_branch
+        env["CODEX_WORKER_INSTALL_SOURCE_DIR"] = ""
+        env["CODEX_WORKER_INSTALL_METHOD"] = "github_archive"
+        if after_full:
+            env["CODEX_WORKER_INSTALL_COMMIT"] = after_full
+
+        inst_proc = subprocess.run(
+            install_cmd,
+            cwd=str(extracted_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        if inst_proc.returncode != 0:
+            detail = (inst_proc.stderr or inst_proc.stdout).strip() or f"exit {inst_proc.returncode}"
+            return {"ok": False, "error": f"install.py failed: {detail}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    cache_path = data_dir / UPDATE_CACHE_FILENAME
+    if cache_path.is_file():
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+
+    updated = bool(after_commit and before_commit != after_commit)
+    if before_commit and after_commit and before_commit != after_commit:
+        msg = f"Updated {before_commit} -> {after_commit} from GitHub and reinstalled plugin."
+    elif after_commit and not before_commit:
+        msg = f"Synced to {after_commit} from GitHub and reinstalled plugin."
+    else:
+        msg = f"Already at {after_commit or 'latest'}; reinstalled plugin from GitHub."
+    return {
+        "ok": True,
+        "updated": updated,
+        "method": "github_archive",
+        "before_commit": before_commit,
+        "after_commit": after_commit,
+        "after_full_commit": after_full,
+        "source_repo_dir": None,
+        "message": msg,
+    }
+
+
 def apply_local_update(
     data_dir: Path,
     *,
     install_base_dir: Path | None = None,
     skip_reload: bool = False,
 ) -> dict[str, Any]:
-    """Pull fast-forward updates from origin into source repo and reinstall."""
+    """Pull fast-forward updates from local Git repo when writable, else download from GitHub."""
     meta = load_install_meta(install_base_dir)
-    source_raw = meta.get("source_repo_dir")
-    if not isinstance(source_raw, str) or not source_raw.strip():
-        return {
-            "ok": False,
-            "error": "Cannot locate local source git repository to update.",
-        }
-    source_repo = Path(source_raw)
-    if not _can_auto_update_repo(str(source_repo)):
-        return {
-            "ok": False,
-            "error": f"Source directory is not an updatable git repository: {source_repo}",
-        }
+    target_repo = (
+        (os.environ.get("CODEX_WORKER_UPDATE_REPO") or meta.get("repo") or DEFAULT_UPDATE_REPO)
+        .strip()
+    )
+    target_branch = (
+        (
+            os.environ.get("CODEX_WORKER_UPDATE_BRANCH")
+            or meta.get("branch")
+            or DEFAULT_UPDATE_BRANCH
+        )
+        .strip()
+        or DEFAULT_UPDATE_BRANCH
+    )
 
+    source_raw = meta.get("source_repo_dir")
+    if not isinstance(source_raw, str) or not source_raw.strip() or not _can_auto_update_repo(source_raw):
+        return _apply_github_archive_update(
+            data_dir,
+            meta,
+            target_repo=target_repo,
+            target_branch=target_branch,
+            install_base_dir=install_base_dir,
+            skip_reload=skip_reload,
+        )
+
+    source_repo = Path(source_raw)
     st_res = run_git(source_repo, ["status", "--porcelain"], timeout=5)
     if st_res.returncode != 0:
         return {"ok": False, "error": f"git status failed: {st_res.stderr.strip()}"}
@@ -1801,7 +2020,7 @@ def apply_local_update(
             "error": "Local repository has uncommitted changes; commit or stash them before updating.",
         }
 
-    branch = str(meta.get("branch") or DEFAULT_UPDATE_BRANCH).strip() or DEFAULT_UPDATE_BRANCH
+    branch = target_branch
     before_res = run_git(source_repo, ["rev-parse", "--short", "HEAD"], timeout=5)
     before_commit = before_res.stdout.strip() if before_res.returncode == 0 else None
 
@@ -1823,7 +2042,12 @@ def apply_local_update(
     after_commit = after_short_res.stdout.strip() if after_short_res.returncode == 0 else None
     after_full = after_full_res.stdout.strip() if after_full_res.returncode == 0 else None
 
-    install_cmd = [sys.executable, str(source_repo / "install.py"), "--skip-doctor"]
+    install_cmd = [
+        sys.executable,
+        str(source_repo / "install.py"),
+        "--skip-doctor",
+        *_infer_install_args(meta, install_base_dir),
+    ]
     if skip_reload:
         install_cmd.append("--skip-reload")
     inst_proc = subprocess.run(
@@ -1853,6 +2077,7 @@ def apply_local_update(
     return {
         "ok": True,
         "updated": updated,
+        "method": "git",
         "before_commit": before_commit,
         "after_commit": after_commit,
         "after_full_commit": after_full,
@@ -1875,6 +2100,8 @@ def format_update_report(info: dict[str, Any]) -> str:
     if info.get("update_available"):
         behind_note = f" ({behind} commits behind)" if isinstance(behind, int) else ""
         status_line = f"**Update available**{behind_note}: `{local_s}` → `{remote_s}`"
+    elif not info.get("local_commit"):
+        status_line = f"**Local version unknown** (remote latest on `{repo}@{branch}`: `{remote_s}`)"
     else:
         status_line = f"**Up to date** on `{repo}@{branch}` (`{local_s}`)"
 
@@ -1891,7 +2118,7 @@ def format_update_report(info: dict[str, Any]) -> str:
             lines.append(f"  - `{c.get('sha')}` {c.get('message')}")
     if info.get("compare_url"):
         lines.append(f"- Compare: {info['compare_url']}")
-    if info.get("update_available") and info.get("update_command"):
+    if (info.get("update_available") or not info.get("local_commit")) and info.get("update_command"):
         lines.append(f"- Update command: `{info['update_command']}`")
     return "\n".join(lines)
 
