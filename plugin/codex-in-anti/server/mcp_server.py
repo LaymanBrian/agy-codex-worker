@@ -483,16 +483,35 @@ class RunManager:
             startup_kill_timer.daemon = True
             startup_kill_timer.start()
 
-        def on_timeout() -> None:
-            nonlocal timed_out
-            timed_out = True
-            codex_run.terminate_process_group(proc)
+        timeout_lock = threading.Lock()
+        last_activity_at = time.monotonic()
+        stop_watchdog = threading.Event()
+        activity_events = frozenset(
+            {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed"}
+        )
 
-        timer: threading.Timer | None = None
+        def touch_activity() -> None:
+            nonlocal last_activity_at
+            with timeout_lock:
+                last_activity_at = time.monotonic()
+
+        watchdog_thread: threading.Thread | None = None
         if timeout > 0:
-            timer = threading.Timer(timeout, on_timeout)
-            timer.daemon = True
-            timer.start()
+            def _watchdog() -> None:
+                nonlocal timed_out
+                while not stop_watchdog.is_set():
+                    with timeout_lock:
+                        remaining = (last_activity_at + timeout) - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        codex_run.terminate_process_group(proc)
+                        if not stop_watchdog.wait(5.0) and proc.poll() is None:
+                            codex_run.kill_process_group(proc)
+                        return
+                    stop_watchdog.wait(min(remaining, 1.0))
+
+            watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+            watchdog_thread.start()
 
         try:
             assert proc.stdout is not None
@@ -508,6 +527,8 @@ class RunManager:
                     except json.JSONDecodeError:
                         evt = None
                     if isinstance(evt, dict):
+                        if evt.get("type") in activity_events:
+                            touch_activity()
                         self._handle_json_event(state, evt)
                         continue
 
@@ -529,8 +550,9 @@ class RunManager:
                 state.error = str(exc)
                 self._append_event(state, {"kind": "error", "message": str(exc)})
         finally:
-            if timer is not None:
-                timer.cancel()
+            stop_watchdog.set()
+            if watchdog_thread is not None:
+                watchdog_thread.join(timeout=2.0)
 
         combined_log = "".join(log_lines)
         log_file.write_text(combined_log, encoding="utf-8")
@@ -565,7 +587,7 @@ class RunManager:
             if state.status != "cancelled":
                 if timed_out:
                     state.status = "error"
-                    state.error = f"Timed out after {timeout}s"
+                    state.error = f"Timed out after {timeout}s of inactivity (since last command/event)"
                     self._append_event(state, {"kind": "error", "message": state.error})
                 elif state.exit_code == 0:
                     state.status = "done"
@@ -968,7 +990,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "timeout": {
                     "type": "integer",
                     "default": 1200,
-                    "description": "Execution timeout in seconds (default: 1200).",
+                    "description": "Inactivity timeout in seconds counted from the latest command/event start (default: 1200).",
                 },
             },
         },
@@ -1317,6 +1339,13 @@ class McpServer:
 
 
 def main() -> int:
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(description="Codex Worker MCP App Server")
     parser.add_argument(
         "--data-dir",

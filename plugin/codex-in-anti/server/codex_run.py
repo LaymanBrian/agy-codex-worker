@@ -81,6 +81,16 @@ def get_codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 
 
+def _configure_utf8_stdio() -> None:
+    """Force UTF-8 on stdio streams (prevents CP936/GBK garbling on Windows)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def find_codex_bin() -> str:
     """Locate the `codex` CLI binary across macOS, Linux, and Windows."""
     env_bin = os.environ.get("CODEX_BIN")
@@ -88,7 +98,7 @@ def find_codex_bin() -> str:
         return env_bin
 
     candidates: list[str] = []
-    for name in ("codex", "codex.cmd", "codex.exe") if os.name == "nt" else ("codex",):
+    for name in ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",):
         found = shutil.which(name)
         if found:
             candidates.append(found)
@@ -96,10 +106,29 @@ def find_codex_bin() -> str:
     if os.name == "nt":
         appdata = os.environ.get("APPDATA")
         localappdata = os.environ.get("LOCALAPPDATA")
+        userprofile = os.environ.get("USERPROFILE")
         if appdata:
-            candidates.append(str(Path(appdata) / "npm" / "codex.cmd"))
+            candidates.extend(
+                [
+                    str(Path(appdata) / "npm" / "codex.cmd"),
+                    str(Path(appdata) / "npm" / "codex.exe"),
+                ]
+            )
         if localappdata:
             candidates.append(str(Path(localappdata) / "Programs" / "codex" / "codex.exe"))
+        if userprofile:
+            candidates.extend(
+                [
+                    str(Path(userprofile) / "scoop" / "shims" / "codex.cmd"),
+                    str(Path(userprofile) / "scoop" / "shims" / "codex.exe"),
+                ]
+            )
+        candidates.extend(
+            [
+                str(Path.home() / ".local" / "bin" / "codex.exe"),
+                str(Path.home() / ".local" / "bin" / "codex.cmd"),
+            ]
+        )
     else:
         candidates.extend(
             [
@@ -119,25 +148,35 @@ def find_codex_bin() -> str:
 
 
 def build_exec_env() -> dict[str, str]:
-    """Ensure standard CLI install directories are present in PATH."""
+    """Ensure standard CLI install directories and UTF-8 Python settings are present."""
     env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    extra: list[str] = []
+    codex_bin_env = env.get("CODEX_BIN")
+    if codex_bin_env and Path(codex_bin_env).is_file():
+        extra.append(str(Path(codex_bin_env).resolve().parent))
     if os.name == "nt":
-        extra = [
+        extra.extend(
             p
             for p in (
                 os.environ.get("APPDATA") and str(Path(os.environ["APPDATA"]) / "npm"),
                 os.environ.get("LOCALAPPDATA")
                 and str(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "codex"),
+                os.environ.get("USERPROFILE")
+                and str(Path(os.environ["USERPROFILE"]) / "scoop" / "shims"),
             )
             if p
-        ]
+        )
     else:
-        extra = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            str(Path.home() / ".local" / "bin"),
-        ]
+        extra.extend(
+            [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                str(Path.home() / ".local" / "bin"),
+            ]
+        )
     for prefix in reversed(extra):
         if prefix not in path_parts:
             path_parts.insert(0, prefix)
@@ -151,6 +190,8 @@ def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.Complet
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -780,17 +821,40 @@ def run_codex(
         syncer.state["pid"] = proc.pid
         syncer.write()
 
-    def on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        emit_progress(quiet, f"timeout after {timeout}s; terminating process")
-        terminate_process_group(proc)
+    timeout_lock = threading.Lock()
+    last_activity_at = time.monotonic()
+    stop_watchdog = threading.Event()
+    is_json_stream = "--json" in cmd
+    activity_events = frozenset(
+        {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed"}
+    )
 
-    timer: threading.Timer | None = None
+    def touch_activity() -> None:
+        nonlocal last_activity_at
+        with timeout_lock:
+            last_activity_at = time.monotonic()
+
+    watchdog_thread: threading.Thread | None = None
     if timeout and timeout > 0:
-        timer = threading.Timer(timeout, on_timeout)
-        timer.daemon = True
-        timer.start()
+        def _watchdog() -> None:
+            nonlocal timed_out
+            while not stop_watchdog.is_set():
+                with timeout_lock:
+                    remaining = (last_activity_at + timeout) - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    emit_progress(
+                        quiet,
+                        f"idle timeout after {timeout}s since last command/event; terminating process",
+                    )
+                    terminate_process_group(proc)
+                    if not stop_watchdog.wait(5.0) and proc.poll() is None:
+                        kill_process_group(proc)
+                    return
+                stop_watchdog.wait(min(remaining, 1.0))
+
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
 
     try:
         assert proc.stdout is not None
@@ -800,6 +864,9 @@ def run_codex(
             if not stripped:
                 continue
 
+            if not is_json_stream:
+                touch_activity()
+
             if stripped.startswith("{"):
                 try:
                     event = json.loads(stripped)
@@ -807,6 +874,8 @@ def run_codex(
                     event = None
                 if isinstance(event, dict):
                     etype = event.get("type")
+                    if etype in activity_events:
+                        touch_activity()
                     if etype == "thread.started":
                         tid = event.get("thread_id")
                         if isinstance(tid, str) and tid:
@@ -951,11 +1020,14 @@ def run_codex(
         else:
             proc.wait()
     finally:
-        if timer is not None:
-            timer.cancel()
+        stop_watchdog.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=2.0)
 
     if timed_out:
-        log_lines.append(f"\n[codex_run] Timed out after {timeout}s\n")
+        log_lines.append(
+            f"\n[codex_run] Timed out after {timeout}s of inactivity (since last command/event)\n"
+        )
 
     exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
     duration_sec = round(time.monotonic() - start, 2)
@@ -1018,7 +1090,7 @@ def run_codex(
                     "Cancelled by user."
                     if cancelled
                     else (
-                        f"Timed out after {timeout}s"
+                        f"Timed out after {timeout}s of inactivity (since last command/event)"
                         if timed_out
                         else (None if exit_code == 0 else (syncer.state.get("error") or f"codex exited with code {exit_code}"))
                     )
@@ -1600,6 +1672,8 @@ def _fetch_git_ls_remote_commit(remote_url: str, branch: str) -> dict[str, Any]:
         ["git", "ls-remote", "--heads", remote_url, branch],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=8,
         env=env,
     )
@@ -1940,6 +2014,8 @@ def _apply_github_archive_update(
             cwd=str(extracted_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             env=env,
         )
@@ -2030,6 +2106,8 @@ def apply_local_update(
         ["git", "-C", str(source_repo), "pull", "--ff-only", "origin", branch],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         env=env,
     )
@@ -2055,6 +2133,8 @@ def apply_local_update(
         cwd=str(source_repo),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     if inst_proc.returncode != 0:
@@ -2148,6 +2228,8 @@ def run_doctor() -> int:
             [codex_bin, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             timeout=10,
         )
@@ -2233,7 +2315,14 @@ def run_doctor() -> int:
     git_ver: str | None = None
     if git_bin:
         try:
-            gp = subprocess.run([git_bin, "--version"], capture_output=True, text=True, timeout=5)
+            gp = subprocess.run(
+                [git_bin, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
             git_ok = gp.returncode == 0
             git_ver = gp.stdout.strip()
         except Exception:
@@ -2302,7 +2391,10 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
         help="Do not sync live run progress to the Codex Worker MCP panel runs directory.",
     )
     parser.add_argument(
-        "--timeout", type=int, default=1200, help="Timeout in seconds (default: 1200)."
+        "--timeout",
+        type=int,
+        default=1200,
+        help="Inactivity timeout in seconds counted from the latest command/event start (default: 1200).",
     )
     parser.add_argument(
         "--log-dir", default=str(DEFAULT_LOG_ROOT), help="Directory for run logs and outputs."
@@ -2310,6 +2402,7 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Orchestrate OpenAI Codex CLI cleanly.")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 

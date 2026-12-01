@@ -6,7 +6,7 @@ Antigravity MCP App 插件、独立 CLI Skill 与混合编排工作流（基于�
 
 - **白名单配置隔离（`isolated` 模式）**：通过 `--ignore-user-config` 跳过 `~/.codex/config.toml` 中的桌面插件、MCP、Hooks 与 Memories，仅白名单提取 `model`、`model_provider`、`model_reasoning_effort`、provider 配置及 `features.shell_snapshot` 等必要项。
 - **MCP App 实时过程面板（`codex_worker`）**：
-  - `start_codex_task` 动态读取 `~/.codex/config.toml`（以及可选的 `worker.config.toml` 覆盖）中的 `model` 与 `model_reasoning_effort`（忽略调用方传入的降档或旧模型参数），默认开启 `persist = true`（方便跨轮 `session_id` 续跑与 `fork_from_session_id` / `codex_run.py fork` 并行分叉复用 Prompt 缓存），`timeout = 1200s`。
+  - `start_codex_task` 动态读取 `~/.codex/config.toml`（以及可选的 `worker.config.toml` 覆盖）中的 `model` 与 `model_reasoning_effort`（忽略调用方传入的降档或旧模型参数），默认开启 `persist = true`（方便跨轮 `session_id` 续跑与 `fork_from_session_id` / `codex_run.py fork` 并行分叉复用 Prompt 缓存），`timeout = 1200s`（按最后一条指令/事件开始执行的无活动超时重置计时）。
   - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏多 Tab 监控、按周期/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`），以及 GitHub 更新检查与面板一键「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
 - **混合编排 Skill（`codex-orchestrator`）**：
   - **主模型（Planner / Reviewer）**：调研、拆解任务、显式分派及最终 Diff Review。

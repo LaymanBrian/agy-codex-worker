@@ -80,19 +80,49 @@ def make_executable(path: Path) -> None:
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def detect_codex_bin() -> str | None:
-    """Locate the `codex` executable from CODEX_BIN, PATH, or standard install dirs."""
-    env_bin = os.environ.get("CODEX_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return os.path.abspath(os.path.expanduser(env_bin))
+def _configure_utf8_stdio() -> None:
+    """Force UTF-8 on stdio streams (prevents CP936/GBK garbling on Windows)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
-    names = ("codex", "codex.cmd", "codex.exe") if os.name == "nt" else ("codex",)
+
+def detect_codex_bin(fallback_bin: str | None = None) -> str | None:
+    """Locate the `codex` executable from CODEX_BIN, PATH, or standard install dirs."""
+    for candidate_env in (os.environ.get("CODEX_BIN"), fallback_bin):
+        if candidate_env and Path(candidate_env).is_file():
+            return os.path.abspath(os.path.expanduser(candidate_env))
+
+    names = ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",)
     for name in names:
         found = shutil.which(name)
         if found:
             return os.path.abspath(found)
 
-    if os.name != "nt":
+    if os.name == "nt":
+        candidates: list[Path] = []
+        appdata = os.environ.get("APPDATA")
+        localappdata = os.environ.get("LOCALAPPDATA")
+        userprofile = os.environ.get("USERPROFILE")
+        if appdata:
+            candidates.extend([Path(appdata) / "npm" / "codex.cmd", Path(appdata) / "npm" / "codex.exe"])
+        if localappdata:
+            candidates.append(Path(localappdata) / "Programs" / "codex" / "codex.exe")
+        if userprofile:
+            candidates.extend(
+                [
+                    Path(userprofile) / "scoop" / "shims" / "codex.cmd",
+                    Path(userprofile) / "scoop" / "shims" / "codex.exe",
+                ]
+            )
+        candidates.extend([Path.home() / ".local" / "bin" / "codex.exe", Path.home() / ".local" / "bin" / "codex.cmd"])
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    else:
         for candidate in (
             Path("/opt/homebrew/bin/codex"),
             Path("/usr/local/bin/codex"),
@@ -103,7 +133,26 @@ def detect_codex_bin() -> str | None:
     return None
 
 
-def build_mcp_config(template_cfg: dict, codex_bin: str | None) -> dict:
+def _load_existing_mcp_env(mcp_config_path: Path) -> dict[str, str]:
+    """Read existing codex_worker env from installed mcp_config.json to preserve user pins."""
+    if not mcp_config_path.is_file():
+        return {}
+    try:
+        raw = json.loads(mcp_config_path.read_text(encoding="utf-8"))
+        env_raw = raw.get("mcpServers", {}).get("codex_worker", {}).get("env")
+        if isinstance(env_raw, dict):
+            return {str(k): str(v) for k, v in env_raw.items() if isinstance(k, str) and v is not None}
+    except Exception:
+        pass
+    return {}
+
+
+def build_mcp_config(
+    template_cfg: dict,
+    codex_bin: str | None,
+    *,
+    existing_env: dict[str, str] | None = None,
+) -> dict:
     """Populate MCP server command and environment for non-login Antigravity launches."""
     cfg = json.loads(json.dumps(template_cfg))
     server_cfg = cfg.get("mcpServers", {}).get("codex_worker")
@@ -113,16 +162,32 @@ def build_mcp_config(template_cfg: dict, codex_bin: str | None) -> dict:
     # Pin the current Python interpreter (preserves miniconda/pyenv/venv Python 3.11+).
     server_cfg["command"] = sys.executable or ("python" if os.name == "nt" else "python3")
 
-    if os.name != "nt":
+    env_block = dict(server_cfg.get("env") or {})
+    # Force UTF-8 across all platforms (crucial on Windows CP936/GBK default code pages).
+    env_block["PYTHONUTF8"] = "1"
+    env_block["PYTHONIOENCODING"] = "utf-8"
+
+    effective_codex_bin = codex_bin
+    if not effective_codex_bin and existing_env:
+        prev_bin = existing_env.get("CODEX_BIN")
+        if prev_bin and Path(prev_bin).is_file():
+            effective_codex_bin = prev_bin
+
+    if os.name == "nt":
+        if effective_codex_bin:
+            env_block["CODEX_BIN"] = effective_codex_bin
+    else:
         py_bin_dir = str(Path(sys.executable).resolve().parent) if sys.executable else None
-        codex_bin_dir = str(Path(codex_bin).parent) if codex_bin else None
+        codex_bin_dir = str(Path(effective_codex_bin).parent) if effective_codex_bin else None
         std_dirs = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
 
-        needs_env = bool(
+        needs_path = bool(
             (codex_bin_dir and codex_bin_dir not in std_dirs)
             or (py_bin_dir and py_bin_dir not in std_dirs)
         )
-        if needs_env:
+        if effective_codex_bin and needs_path:
+            env_block["CODEX_BIN"] = effective_codex_bin
+        if needs_path:
             path_entries: list[str] = []
             for p in (
                 codex_bin_dir,
@@ -137,12 +202,9 @@ def build_mcp_config(template_cfg: dict, codex_bin: str | None) -> dict:
             ):
                 if p and p not in path_entries:
                     path_entries.append(p)
-            env_block = dict(server_cfg.get("env") or {})
-            if codex_bin:
-                env_block["CODEX_BIN"] = codex_bin
             env_block["PATH"] = os.pathsep.join(path_entries)
-            server_cfg["env"] = env_block
 
+    server_cfg["env"] = env_block
     return cfg
 
 
@@ -160,6 +222,8 @@ def _run_git_text(repo_root: Path, args: list[str]) -> str | None:
             ["git", "-C", str(repo_root), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if proc.returncode == 0:
@@ -276,8 +340,9 @@ def install_plugin(
     shutil.copy2(src_plugin / "plugin.json", target_plugin / "plugin.json")
 
     template_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
-    codex_bin = detect_codex_bin()
-    mcp_cfg = build_mcp_config(template_cfg, codex_bin)
+    existing_env = _load_existing_mcp_env(target_plugin / "mcp_config.json")
+    codex_bin = detect_codex_bin(fallback_bin=existing_env.get("CODEX_BIN"))
+    mcp_cfg = build_mcp_config(template_cfg, codex_bin, existing_env=existing_env)
     (target_plugin / "mcp_config.json").write_text(
         json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -350,6 +415,7 @@ def refresh_antigravity_mcp(server_name: str = "codex-in-anti_codex_worker") -> 
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     args = parse_args()
     repo_root = Path(__file__).resolve().parent
 
