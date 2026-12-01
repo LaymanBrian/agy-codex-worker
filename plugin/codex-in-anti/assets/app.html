@@ -7,808 +7,679 @@
   <style>
     :root {
       color-scheme: light dark;
+      --surface: var(--color-background-primary, light-dark(#fff, #18191d));
+      --surface-raised: var(--color-background-secondary, light-dark(#f8f9fb, #202126));
+      --surface-muted: var(--color-background-tertiary, light-dark(#eef0f4, #2a2c32));
+      --ink: var(--color-text-primary, light-dark(#20232b, #eef0f4));
+      --muted: var(--color-text-secondary, light-dark(#515b6a, #b1b7c2));
+      --subtle: var(--color-text-tertiary, light-dark(#626c7c, #959eac));
+      --border: var(--color-border-primary, light-dark(#dce0e7, #34363e));
+      --border-soft: var(--color-border-secondary, light-dark(#e7e9ef, #2d2f36));
+      --ring: var(--color-ring-primary, light-dark(#3569dc, #83a8ff));
+
+      --info: var(--color-text-info, light-dark(#245bbe, #96b9ff));
+      --info-bg: var(--color-background-info, light-dark(#eaf1ff, #23314c));
+      --info-border: var(--color-border-info, light-dark(#c8d9fc, #384e74));
+      --success: var(--color-text-success, light-dark(#207443, #81d8a0));
+      --success-bg: var(--color-background-success, light-dark(#eaf6ee, #203328));
+      --success-border: var(--color-border-success, light-dark(#c9e7d3, #365744));
+      --warning: var(--color-text-warning, light-dark(#875600, #efbe6c));
+      --warning-bg: var(--color-background-warning, light-dark(#fff4df, #392d1d));
+      --warning-border: var(--color-border-warning, light-dark(#efd9ac, #59462a));
+      --danger: var(--color-text-danger, light-dark(#ae3442, #ffa0a9));
+      --danger-bg: var(--color-background-danger, light-dark(#fceef0, #3b262c));
+      --danger-border: var(--color-border-danger, light-dark(#f2cbd1, #5e3942));
+
+      --shadow: 0 1px 3px light-dark(rgb(29 39 57 / 0.07), rgb(0 0 0 / 0.2));
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --thumb: color-mix(in srgb, var(--muted) 32%, transparent);
     }
 
     * {
       box-sizing: border-box;
+      scrollbar-width: thin;
+      scrollbar-color: var(--thumb) transparent;
     }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--thumb); border-radius: 999px; }
 
     html, body {
       height: 100%;
       margin: 0;
-      padding: 0;
-      background: var(--color-background-primary, #111318);
-      color: var(--color-text-primary, #e6edf3);
-      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
-      font-size: 13px;
-      line-height: 1.55;
+      background: var(--surface);
+      color: var(--ink);
+      font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    }
+
+    button:disabled { opacity: 0.55; cursor: default; }
+
+    button:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
     }
 
     .app {
-      padding: 8px 14px 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 9px;
+      padding: 0 12px 10px;
     }
 
-    .app.is-panel {
-      height: 100vh;
-      overflow: hidden;
-    }
+    .app.is-panel { height: 100vh; overflow: hidden; }
 
     .app.is-inline {
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
-      border-radius: 10px;
-      padding: 10px 14px;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: var(--surface-raised);
+      box-shadow: var(--shadow);
     }
 
-    .panel-bar {
-      flex-shrink: 0;
+    .panel-topbar {
+      display: flex;
+      flex: none;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      min-height: 49px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .panel-brand, .panel-tools {
       display: flex;
       align-items: center;
       gap: 6px;
+    }
+
+    .panel-brand .ico {
+      width: 25px;
+      height: 25px;
+      padding: 4px;
+      border: 1px solid var(--info-border);
+      border-radius: 7px;
+      background: var(--info-bg);
+      color: var(--info);
+    }
+
+    .panel-title {
+      font-size: 13px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+
+    .panel-count, .run-source {
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .panel-count.is-active { background: var(--info-bg); color: var(--info); }
+    .panel-tools { flex-wrap: wrap; gap: 3px; }
+
+    .icon-btn, .update-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      min-height: 27px;
+      padding: 3px 7px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 550;
+      white-space: nowrap;
+    }
+
+    .icon-btn:not(:disabled):hover, .icon-btn.active {
+      background: var(--surface-muted);
+      color: var(--ink);
+    }
+
+    .icon-btn:active, .icon-btn.active { border-color: var(--border); }
+    .icon-btn.has-update { color: var(--warning); }
+    .update-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+
+    .run-strip {
+      display: flex;
+      flex: none;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding: 3px 3px 5px;
+      margin: -3px -3px 0;
       overflow-x: auto;
-      padding-bottom: 6px;
-      border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
     }
 
     .run-tab {
-      flex-shrink: 0;
       display: inline-flex;
+      flex: none;
       align-items: center;
       gap: 6px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 12px;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .run-tab:hover {
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
-      color: var(--color-text-primary, #e6edf3);
-    }
-
-    .run-tab.active {
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.18));
-      border-color: var(--color-border-primary, rgba(128, 128, 128, 0.35));
-      color: var(--color-text-primary, #e6edf3);
-      font-weight: 500;
-    }
-
-    .icon-btn {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 3px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.25));
-      background: transparent;
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 11.5px;
-      cursor: pointer;
-    }
-
-    .icon-btn:hover {
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
-      color: var(--color-text-primary, #e6edf3);
-    }
-
-    .shell {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-    }
-
-    .app.is-panel .shell {
-      flex: 1;
-    }
-
-    .trace-header {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 4px 0 6px;
-    }
-
-    .trace-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 2px 4px;
-      margin-left: -4px;
-      border: none;
-      border-radius: 5px;
-      background: transparent;
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 12.5px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-
-    .trace-toggle:hover {
-      color: var(--color-text-primary, #e6edf3);
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.1));
-    }
-
-    .trace-toggle.is-error {
-      color: var(--color-text-danger, #f85149);
-    }
-
-    .trace-meta {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-      font-size: 11.5px;
-      color: var(--color-text-tertiary, #6e7781);
-    }
-
-    .meta-sep {
-      opacity: 0.45;
-    }
-
-    .stop-link {
-      padding: 1px 7px;
-      border-radius: 5px;
-      border: 1px solid var(--color-border-danger, rgba(248, 81, 73, 0.4));
-      background: transparent;
-      color: var(--color-text-danger, #f85149);
-      font-size: 11.5px;
-      cursor: pointer;
-    }
-
-    .stop-link:hover {
-      background: var(--color-background-danger, rgba(248, 81, 73, 0.12));
-    }
-
-    .prompt-strip {
-      flex-shrink: 0;
-      display: flex;
-      align-items: flex-start;
-      gap: 6px;
-      padding: 2px 0 6px;
-      font-size: 12px;
-      color: var(--color-text-tertiary, #6e7781);
-      cursor: pointer;
-      user-select: none;
-    }
-
-    .prompt-strip-text {
-      flex: 1;
-      min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .prompt-strip.expanded .prompt-strip-text {
-      white-space: pre-wrap;
-      word-break: break-word;
-      overflow: visible;
-      color: var(--color-text-secondary, #8b949e);
-    }
-
-    .timeline-wrap {
-      position: relative;
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-    }
-
-    .app.is-panel .timeline-wrap {
-      flex: 1;
-    }
-
-    .timeline {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      overflow-y: auto;
-      padding: 2px 4px 36px 0;
-    }
-
-    .app.is-inline .timeline {
-      max-height: 440px;
-    }
-
-    .app.is-panel .timeline {
-      height: 100%;
-    }
-
-    .timeline > * {
-      flex-shrink: 0;
-    }
-
-    .empty-hint {
-      padding: 10px 2px;
-      font-size: 12.5px;
-      color: var(--color-text-tertiary, #6e7781);
-    }
-
-    /* Group / Activity Cluster */
-    .group {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .group-header {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      padding: 3px 4px;
-      margin-left: -4px;
-      border: none;
-      border-radius: 5px;
-      background: transparent;
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 12.5px;
-      font-weight: 500;
-      text-align: left;
-      cursor: pointer;
-      width: fit-content;
       max-width: 100%;
-    }
-
-    .group-header:hover {
-      color: var(--color-text-primary, #e6edf3);
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.1));
-    }
-
-    .group-header-label {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .group-rail {
-      margin-left: 7px;
-      padding-left: 14px;
-      border-left: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.25));
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-
-    /* Individual tool row inside rail */
-    .step-item {
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-
-    .step-row {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 2.5px 4px;
-      margin-left: -4px;
-      border: none;
-      border-radius: 5px;
+      min-height: 28px;
+      padding: 3px 8px;
+      border: 1px solid transparent;
+      border-radius: 7px;
       background: transparent;
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 12.5px;
-      text-align: left;
-      width: 100%;
-      cursor: pointer;
-    }
-
-    .step-row:hover {
-      color: var(--color-text-primary, #e6edf3);
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.08));
-    }
-
-    .step-row.is-failed {
-      color: var(--color-text-danger, #f85149);
-    }
-
-    .step-row.is-running {
-      color: var(--color-text-primary, #e6edf3);
-    }
-
-    .step-label {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      color: var(--muted);
+      font-size: 11.5px;
       white-space: nowrap;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
+      font-variant-numeric: tabular-nums;
     }
 
-    .step-label.is-prose-label {
-      font-family: inherit;
-      font-size: 12.5px;
-    }
+    .run-tab:hover { background: var(--surface-raised); color: var(--ink); }
+    .run-tab.active { border-color: var(--border); background: var(--surface-muted); color: var(--ink); }
+    .run-tab-label { overflow: hidden; text-overflow: ellipsis; }
+    .run-source { flex: none; font: 600 9px/1.5 var(--mono); }
+    .run-tab.active .run-source { background: var(--surface); }
 
-    .step-output {
-      margin: 2px 0 4px 20px;
-      padding: 8px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
-      background: var(--color-background-secondary, rgba(128, 128, 128, 0.08));
-      color: var(--color-text-secondary, #9da7b3);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 11.5px;
-      line-height: 1.45;
-      white-space: pre-wrap;
-      word-break: break-word;
-      max-height: 220px;
-      overflow-y: auto;
-    }
-
-    /* File changes */
-    .file-row {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-      padding: 2px 0;
-    }
-
-    .file-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
-      border-radius: 5px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.25));
-      background: var(--color-background-secondary, rgba(128, 128, 128, 0.08));
-      color: var(--color-text-primary, #e6edf3);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 11.5px;
-      cursor: pointer;
-    }
-
-    .file-link:hover {
-      border-color: var(--color-ring-primary, #388bfd);
-    }
-
-    .kind-add { color: var(--color-text-success, #3fb950); font-weight: 700; }
-    .kind-update, .kind-modify { color: var(--color-text-info, #58a6ff); font-weight: 700; }
-    .kind-delete { color: var(--color-text-danger, #f85149); font-weight: 700; }
-
-    /* Prominent Commentary Prose */
-    .commentary {
-      font-size: 13.5px;
-      line-height: 1.65;
-      color: var(--color-text-primary, #e6edf3);
-      padding: 4px 0;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-
-    .commentary code,
-    .handoff-summary code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.16));
-      padding: 1px 5px;
-      border-radius: 4px;
-      color: var(--color-text-primary, #e6edf3);
-    }
-
-    .log-error {
-      padding: 6px 10px;
-      border-radius: 6px;
-      background: var(--color-background-danger, rgba(248, 81, 73, 0.12));
-      color: var(--color-text-danger, #f85149);
-      font-size: 12px;
-      word-break: break-word;
-    }
-
-    /* Icons & Status Dots */
-    .ico {
-      width: 14px;
-      height: 14px;
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      opacity: 0.85;
-    }
-
-    .chev {
-      width: 12px;
-      height: 12px;
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      opacity: 0.7;
-      transition: transform 0.12s ease;
-    }
-
-    .chev.open {
-      transform: rotate(90deg);
-    }
+    .status-running { --status-ink: var(--info); --status-bg: var(--info-bg); --status-border: var(--info-border); }
+    .status-done { --status-ink: var(--success); --status-bg: var(--success-bg); --status-border: var(--success-border); }
+    .status-error { --status-ink: var(--danger); --status-bg: var(--danger-bg); --status-border: var(--danger-border); }
+    .status-cancelled, .update-status.is-available { --status-ink: var(--warning); --status-bg: var(--warning-bg); --status-border: var(--warning-border); }
 
     .dot {
-      width: 7px;
-      height: 7px;
+      display: inline-block;
+      flex: none;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
       background: currentColor;
-      display: inline-block;
-      flex-shrink: 0;
+      color: var(--status-ink, var(--subtle));
     }
 
-    .dot.pulse {
-      animation: pulse 1.2s ease-in-out infinite;
-    }
+    .dot.pulse { animation: pulse 1.6s ease-in-out infinite; }
 
     @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.35; transform: scale(0.8); }
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
     }
 
-    /* Floating Circular Scroll-to-Bottom Button (Codex-style) */
-    .jump-circle-btn {
-      position: absolute;
-      left: 50%;
-      bottom: 12px;
-      transform: translateX(-50%);
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.35));
-      background: var(--color-background-secondary, rgba(30, 34, 42, 0.92));
-      color: var(--color-text-primary, #e6edf3);
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      z-index: 10;
-      backdrop-filter: blur(6px);
+    .ico, .chev { width: 14px; height: 14px; flex: none; }
+    .chev { width: 12px; height: 12px; opacity: 0.8; }
+    .chev.open { transform: rotate(90deg); }
+
+    .usage-panel, .update-panel, .run-header, .handoff {
+      min-width: 0;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-raised);
+      box-shadow: var(--shadow);
     }
 
-    .jump-circle-btn:hover {
-      background: var(--color-background-tertiary, rgba(48, 54, 65, 0.98));
-      border-color: var(--color-ring-primary, #58a6ff);
-    }
-
-    /* Final Handoff Section */
-    .handoff {
-      flex-shrink: 0;
-      margin-top: 4px;
-      padding-top: 10px;
-      border-top: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    .usage-panel, .update-panel {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 9px;
+      overflow: auto;
+      overscroll-behavior: contain;
     }
 
-    .app.is-panel .handoff {
-      max-height: 220px;
-      overflow-y: auto;
-    }
+    .usage-panel > *, .update-panel > * { flex: none; }
+    .usage-panel { max-height: min(360px, 43vh); }
+    .update-panel { max-height: min(250px, 36vh); }
 
-    .handoff-summary {
-      font-size: 13.5px;
-      line-height: 1.65;
-      color: var(--color-text-primary, #e6edf3);
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-
-    .verify-list {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-
-    .verify-item {
+    .usage-head, .update-head, .heatmap-head {
       display: flex;
       flex-wrap: wrap;
-      align-items: baseline;
-      gap: 6px;
-      font-size: 12px;
-    }
-
-    .exit-badge {
-      flex-shrink: 0;
-      padding: 1px 6px;
-      border-radius: 4px;
-      font-size: 10.5px;
-      font-weight: 600;
-      letter-spacing: 0.02em;
-    }
-
-    .exit-ok {
-      background: var(--color-background-success, rgba(63, 185, 80, 0.16));
-      color: var(--color-text-success, #3fb950);
-    }
-
-    .exit-fail {
-      background: var(--color-background-danger, rgba(248, 81, 73, 0.16));
-      color: var(--color-text-danger, #f85149);
-    }
-
-    .verify-cmd {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      color: var(--color-text-primary, #e6edf3);
-      word-break: break-word;
-    }
-
-    .verify-note {
-      color: var(--color-text-secondary, #8b949e);
-      font-size: 11.5px;
-    }
-
-    .risks {
-      margin: 0;
-      padding-left: 16px;
-      font-size: 12px;
-      color: var(--color-text-warning, #d29922);
-    }
-
-    .icon-btn.active {
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.2));
-      border-color: var(--color-ring-primary, #58a6ff);
-      color: var(--color-text-primary, #e6edf3);
-      font-weight: 500;
-    }
-
-    .usage-panel {
-      flex-shrink: 0;
-      padding: 8px 10px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
-      border-radius: 8px;
-      background: var(--color-background-secondary, rgba(128, 128, 128, 0.06));
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-height: 360px;
-      overflow-y: auto;
-    }
-
-    .usage-head {
-      display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
+      gap: 6px 10px;
     }
+
+    .usage-head strong, .heatmap-head strong, .update-head strong { font-weight: 650; }
 
     .usage-periods {
       display: inline-flex;
-      align-items: center;
-      gap: 4px;
+      flex-wrap: wrap;
+      gap: 2px;
+      padding: 2px;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      background: var(--surface-muted);
     }
 
     .usage-pill {
-      padding: 2px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.25));
+      padding: 2px 7px;
+      border: 1px solid transparent;
+      border-radius: 5px;
       background: transparent;
-      color: var(--color-text-secondary, #8b949e);
+      color: var(--muted);
       font-size: 11px;
-      cursor: pointer;
+      white-space: nowrap;
     }
 
+    .usage-pill:hover { color: var(--ink); }
     .usage-pill.active {
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.22));
-      border-color: var(--color-ring-primary, #58a6ff);
-      color: var(--color-text-primary, #e6edf3);
-      font-weight: 500;
+      border-color: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      color: var(--ink);
+      font-weight: 600;
     }
 
     .usage-kpis {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
       gap: 6px;
     }
 
     .usage-kpi {
-      padding: 5px 7px;
-      border-radius: 6px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.18));
-      background: var(--color-background-primary, rgba(17, 19, 24, 0.45));
+      padding: 6px 8px;
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
     }
 
-    .usage-kpi-label {
-      font-size: 10.5px;
-      color: var(--color-text-tertiary, #6e7781);
-    }
-
+    .usage-kpi-label { color: var(--subtle); font-size: 11px; }
     .usage-kpi-val {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--color-text-primary, #e6edf3);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      margin-top: 1px;
+      font-size: 15px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
     }
 
     .heatmap-box {
-      padding: 6px 8px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.18));
-      border-radius: 6px;
+      padding: 8px;
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      background: var(--surface);
       font-size: 11px;
+      font-variant-numeric: tabular-nums;
     }
 
-    .heatmap-head {
+    .heatmap-heading, .heatmap-legend {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
       flex-wrap: wrap;
-      gap: 4px 8px;
+      align-items: center;
+      gap: 3px 7px;
     }
 
-    .heatmap-legend {
-      display: flex;
-      align-items: center;
-      gap: 3px;
-      color: var(--color-text-secondary, #8b949e);
-    }
+    .heatmap-summary, .heatmap-legend { color: var(--subtle); }
+    .heatmap-legend { gap: 3px; white-space: nowrap; }
 
     .heatmap-body {
       display: flex;
+      min-width: 0;
       gap: 6px;
-      overflow-x: auto;
-      padding: 2px;
       margin-top: 4px;
+      padding: 3px;
+      overflow-x: auto;
     }
 
-    .heatmap-weekdays {
+    .heatmap-weekdays, .heatmap-grid {
       display: grid;
-      grid-template-rows: repeat(7, 10px);
-      gap: 3px;
       flex: none;
-      font-size: 9px;
-      line-height: 10px;
-      color: var(--color-text-secondary, #8b949e);
+      grid-template-rows: repeat(7, 11px);
+      gap: 3px;
     }
 
-    .heatmap-grid {
-      display: grid;
-      grid-template-rows: repeat(7, 10px);
-      grid-auto-flow: column;
-      grid-auto-columns: 10px;
-      gap: 3px;
-      flex: none;
-    }
+    .heatmap-weekdays { color: var(--subtle); font-size: 9px; line-height: 11px; }
+    .heatmap-grid { grid-auto-flow: column; grid-auto-columns: 11px; }
 
-    .heatmap-legend span,
-    .hm-cell {
-      width: 10px;
-      height: 10px;
+    .heatmap-legend span, .hm-cell {
+      width: 11px;
+      height: 11px;
       padding: 0;
-      border: 1px solid rgba(128, 128, 128, 0.2);
-      border-radius: 2px;
+      border: 1px solid rgb(127 127 127 / 0.14);
+      border-radius: 2.5px;
     }
 
-    .hm-cell {
-      appearance: none;
-      cursor: pointer;
-    }
+    .hm-l0 { background: var(--surface-muted); }
+    .hm-l1 { background: light-dark(#bce6cc, #255439); }
+    .hm-l2 { background: light-dark(#78ca99, #32774e); }
+    .hm-l3 { background: light-dark(#3ba970, #3d9f68); }
+    .hm-l4 { background: light-dark(#22754b, #67d894); }
 
-    .hm-l0 { background: light-dark(#ebedf0, #161b22); }
-    .hm-l1 { background: light-dark(#9be9a8, #0e4429); }
-    .hm-l2 { background: light-dark(#40c463, #006d32); }
-    .hm-l3 { background: light-dark(#30a14e, #26a641); }
-    .hm-l4 { background: light-dark(#216e39, #39d353); }
-
-    .hm-cell.selected {
-      box-shadow: 0 0 0 1px var(--color-text-primary, #e6edf3);
-    }
-
-    .hm-cell:focus-visible {
-      outline: 1px solid var(--color-ring-primary, #58a6ff);
-      outline-offset: 1px;
-    }
+    .hm-cell:hover { box-shadow: 0 0 0 1px var(--muted); }
+    .hm-cell.selected { box-shadow: 0 0 0 1px var(--ink); }
+    .hm-cell:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
 
     .heatmap-detail {
-      margin-top: 4px;
-      padding: 2px 5px;
-      border-radius: 4px;
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.14));
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
+      margin-top: 5px;
+      padding: 4px 7px;
+      border: 1px solid var(--info-border);
+      border-radius: 5px;
+      background: var(--info-bg);
+      color: var(--info);
+      overflow-wrap: anywhere;
+    }
+
+    .usage-table-wrap {
+      max-width: 100%;
       overflow-x: auto;
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      background: var(--surface);
     }
 
-    .usage-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 11.5px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    .usage-table th,
-    .usage-table td {
-      padding: 3px 6px;
+    .usage-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+    .usage-table th, .usage-table td {
+      padding: 5px 8px;
       text-align: right;
-      border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.15));
       white-space: nowrap;
     }
 
-    .usage-table th:first-child,
-    .usage-table td:first-child {
-      text-align: left;
-      font-family: inherit;
+    .usage-table th:first-child, .usage-table td:first-child { text-align: left; }
+    .usage-table th { background: var(--surface-muted); color: var(--muted); font-weight: 600; }
+    .usage-table td { border-top: 1px solid var(--border-soft); }
+    .usage-table tr:hover td { background: var(--surface-raised); }
+    .usage-table td:last-child { font-weight: 700; }
+
+    .update-head { justify-content: flex-start; }
+    .update-repo, .update-commits code {
+      padding: 2px 5px;
+      border: 1px solid var(--border-soft);
+      border-radius: 5px;
+      background: var(--surface-muted);
+      color: var(--muted);
+      font: 11px/1.4 var(--mono);
+      overflow-wrap: anywhere;
     }
 
-    .usage-table th {
-      color: var(--color-text-tertiary, #6e7781);
-      font-weight: 500;
+    .update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .update-actions .icon-btn { background: var(--surface); border-color: var(--border); }
+    .update-btn { background: var(--info-bg); border-color: var(--info-border); color: var(--info); font-weight: 650; }
+    .update-btn:not(:disabled):hover { border-color: var(--ring); }
+    .update-status, .update-msg, .log-error {
+      padding: 6px 8px;
+      border: 1px solid var(--status-border, var(--border-soft));
+      border-radius: 6px;
+      background: var(--status-bg, var(--surface-muted));
+      color: var(--status-ink, var(--muted));
+      font-size: 11.5px;
+      overflow-wrap: anywhere;
     }
 
-    .icon-btn.has-update {
-      border-color: var(--color-border-warning, rgba(210, 153, 34, 0.55));
-      color: var(--color-text-warning, #d29922);
-    }
-
-    .update-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--color-text-warning, #d29922);
-      display: inline-block;
-    }
-
-    .update-panel {
-      flex-shrink: 0;
-      padding: 8px 10px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
-      border-radius: 8px;
-      background: var(--color-background-secondary, rgba(128, 128, 128, 0.06));
+    .update-commits { margin: 0; padding: 0; list-style: none; font-size: 11.5px; color: var(--muted); }
+    .update-commits li {
       display: flex;
-      flex-direction: column;
-      gap: 6px;
-      font-size: 12px;
-      max-height: 240px;
-      overflow-y: auto;
+      align-items: baseline;
+      gap: 7px;
+      padding: 4px 0;
+      overflow-wrap: anywhere;
     }
 
-    .update-actions {
+    .update-commits li + li { border-top: 1px solid var(--border-soft); }
+    .update-commits code { flex: none; }
+
+    .shell { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+    .app.is-panel .shell { flex: 1 0 0; }
+    .app.is-panel .shell:has(.timeline-wrap) { flex-basis: min(164px, 42vh); }
+
+    .run-header { flex: none; padding: 8px 9px; }
+    .trace-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .trace-toggle, .stop-link {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .update-btn {
-      padding: 2px 9px;
-      border-radius: 6px;
-      border: 1px solid var(--color-ring-primary, #58a6ff);
-      background: rgba(88, 166, 255, 0.14);
-      color: var(--color-text-primary, #e6edf3);
+      min-height: 26px;
+      padding: 3px 8px;
+      border: 1px solid var(--status-border, var(--border));
+      border-radius: 999px;
+      background: var(--status-bg, var(--surface-muted));
+      color: var(--status-ink, var(--muted));
       font-size: 11.5px;
-      font-weight: 500;
-      cursor: pointer;
+      font-weight: 650;
     }
 
-    .update-btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
+    .trace-toggle:hover { border-color: currentColor; }
+    .stop-link { border-color: var(--danger-border); background: var(--surface); color: var(--danger); }
+    .stop-link:hover { background: var(--danger-bg); }
+    #elapsed-timer { font-variant-numeric: tabular-nums; }
 
-    .update-commits {
-      margin: 0;
-      padding-left: 16px;
-      font-size: 11.5px;
-      color: var(--color-text-secondary, #8b949e);
-    }
-
-    .update-msg {
-      padding: 5px 8px;
+    .trace-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+    .trace-meta:empty { display: none; }
+    .meta-chip {
+      min-width: 0;
+      padding: 1px 6px;
+      border: 1px solid var(--border-soft);
       border-radius: 5px;
-      font-size: 11.5px;
-      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.14));
-      color: var(--color-text-primary, #e6edf3);
-      word-break: break-word;
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11px;
+      overflow-wrap: anywhere;
     }
 
-    .update-msg.is-err {
-      background: var(--color-background-danger, rgba(248, 81, 73, 0.12));
-      color: var(--color-text-danger, #f85149);
+    .meta-chip.is-cli { background: var(--surface-muted); font: 600 10px/1.65 var(--mono); }
+    .meta-chip.is-tokens { font-variant-numeric: tabular-nums; }
+
+    .prompt-strip {
+      display: flex;
+      flex: none;
+      align-items: flex-start;
+      gap: 6px;
+      width: 100%;
+      padding: 5px 8px;
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      background: var(--surface-raised);
+      color: var(--muted);
+      font-size: 12px;
+      text-align: left;
+    }
+
+    .prompt-strip:hover { background: var(--surface-muted); color: var(--ink); }
+    .prompt-strip .chev { margin-top: 3px; transition: transform 160ms ease; }
+    .prompt-strip.expanded .chev { transform: rotate(90deg); }
+    .prompt-strip-body { position: relative; min-width: 0; min-height: 1.5em; flex: 1; }
+    .prompt-strip-preview {
+      position: absolute;
+      inset-inline: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: opacity 140ms ease;
+    }
+
+    .prompt-strip.expanded .prompt-strip-preview { opacity: 0; }
+    .prompt-strip-content {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 180ms ease, opacity 140ms ease;
+    }
+
+    .prompt-strip.expanded .prompt-strip-content { grid-template-rows: 1fr; opacity: 1; }
+    .prompt-strip-text {
+      display: block;
+      min-height: 0;
+      max-height: min(112px, 18vh);
+      overflow: hidden;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .prompt-strip.expanded .prompt-strip-text { overflow: auto; }
+
+    .timeline-wrap { position: relative; display: flex; flex-direction: column; min-height: 0; }
+    .app.is-panel .timeline-wrap { flex: 1; min-height: 48px; }
+    .timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 0;
+      padding: 3px 4px 34px 3px;
+      overflow-y: auto;
+    }
+
+    .app.is-inline .timeline { max-height: 440px; }
+    .app.is-panel .timeline { height: 100%; }
+    .timeline > * { flex: none; }
+
+    .empty-hint {
+      padding: 14px 6px;
+      color: var(--subtle);
+      font-size: 12px;
+      text-align: center;
+      overflow-wrap: anywhere;
+    }
+
+    .run-strip .empty-hint, .usage-panel .empty-hint, .update-panel .empty-hint { padding: 4px 6px; }
+    .app > .empty-hint { margin: auto 0; }
+
+    .group, .group-rail, .step-item { display: flex; flex-direction: column; gap: 3px; }
+    .group-header, .step-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      max-width: 100%;
+      padding: 4px 6px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      text-align: left;
+    }
+
+    .group-header { width: fit-content; font-weight: 600; }
+    .group-header:hover, .step-row:hover { background: var(--surface-muted); color: var(--ink); }
+    .group-header-label, .step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .group-rail { margin-left: 13px; padding-left: 9px; border-left: 1px solid var(--border); }
+    .step-row { width: 100%; }
+    .step-row.is-failed { background: var(--danger-bg); color: var(--danger); }
+    .step-row.is-failed:hover { border-color: var(--danger-border); }
+    .step-row.is-running { color: var(--info); }
+    .step-label { flex: 1; font: 11.5px/1.5 var(--mono); }
+    .step-label.is-prose-label { font: inherit; }
+
+    .step-output {
+      max-height: 220px;
+      margin: 1px 0 4px 5px;
+      padding: 8px 10px;
+      overflow-y: auto;
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      background: var(--surface-muted);
+      color: var(--ink);
+      font: 11.5px/1.55 var(--mono);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .file-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .file-link {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      min-width: 0;
+      max-width: 100%;
+      padding: 3px 7px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--ink);
+      font: 11px/1.45 var(--mono);
+      text-align: left;
+      overflow-wrap: anywhere;
+    }
+
+    .file-link:hover { border-color: var(--info-border); background: var(--info-bg); color: var(--info); }
+    .file-link > span { min-width: 0; }
+    .file-link .kind-add, .file-link .kind-update, .file-link .kind-delete { flex: none; font-weight: 700; }
+    .kind-add { color: var(--success); }
+    .kind-update { color: var(--info); }
+    .kind-delete { color: var(--danger); }
+
+    .commentary, .handoff-summary {
+      font-size: 13px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .commentary { padding: 2px 4px; }
+    .commentary code, .handoff-summary code {
+      padding: 1px 4px;
+      border: 1px solid var(--border-soft);
+      border-radius: 4px;
+      background: var(--surface-muted);
+      font: 0.9em var(--mono);
+    }
+
+    .jump-circle-btn {
+      position: absolute;
+      left: 50%;
+      bottom: 8px;
+      z-index: 1;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 31px;
+      height: 31px;
+      padding: 0;
+      transform: translateX(-50%);
+      border: 1px solid var(--border);
+      border-radius: 50%;
+      background: var(--surface-raised);
+      box-shadow: 0 2px 9px light-dark(rgb(29 39 57 / 0.14), rgb(0 0 0 / 0.28));
+      color: var(--ink);
+    }
+
+    .jump-circle-btn:hover { border-color: var(--ring); background: var(--info-bg); color: var(--info); }
+
+    .handoff { display: flex; flex: none; flex-direction: column; gap: 10px; }
+    .app.is-panel .handoff { flex-shrink: 1; max-height: min(220px, 25vh); overflow-y: auto; }
+    .handoff > * { flex: none; }
+    .handoff-label {
+      margin: 0 0 4px;
+      color: var(--subtle);
+      font-size: 11px;
+      font-weight: 650;
+    }
+
+    .verify-list { display: flex; flex-direction: column; gap: 5px; }
+    .verify-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; font-size: 11.5px; }
+    .exit-badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+    .exit-ok { background: var(--success-bg); color: var(--success); }
+    .exit-fail { background: var(--danger-bg); color: var(--danger); }
+    .verify-cmd { min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+    .verify-note { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+    .risks { margin: 0; padding-left: 16px; color: var(--warning); font-size: 12px; overflow-wrap: anywhere; }
+
+    @media (max-width: 390px) {
+      .app.is-panel { padding-inline: 9px; }
+      .panel-topbar { gap: 6px; }
+      .panel-brand { gap: 4px; }
+      .panel-brand .ico { width: 22px; height: 22px; padding: 3px; }
+      .panel-tools .icon-btn { position: relative; gap: 3px; padding-inline: 4px; }
+      .panel-tools .ico { width: 12px; height: 12px; }
+      .update-dot { position: absolute; inset-block-start: 3px; inset-inline-end: 2px; width: 4px; height: 4px; }
+    }
+
+    @media (max-width: 340px) {
+      .panel-brand { display: grid; grid-template-columns: auto auto; gap: 1px 4px; }
+      .panel-brand .ico { grid-row: span 2; }
+      .panel-title { line-height: 1.2; }
+      .panel-count { justify-self: start; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
   </style>
 </head>
@@ -884,7 +755,46 @@ Boolean requesting whether a visible border and background is provided by the ho
 - "model": Tool visible to and callable by the agent
 - "app": Tool callable by the app from this server only`),csp:c.never().optional(),permissions:c.never().optional()}),Tw=c.object({mimeTypes:c.array(c.string()).optional().describe('Array of supported MIME types for UI resources.\nMust include `"text/html;profile=mcp-app"` for MCP Apps support.')}),Pw=c.object({method:c.literal("ui/download-file"),params:c.object({contents:c.array(c.union([Ku,Qu])).describe("Resource contents to download \u2014 embedded (inline data) or linked (host fetches). Uses standard MCP resource types.")})}),Ow=c.object({method:c.literal("ui/message"),params:c.object({role:c.literal("user").describe('Message role, currently only "user" is supported.'),content:c.array(Tr).describe("Message content blocks (text, image, etc.).")})}),Nw=c.object({method:c.literal("ui/notifications/sandbox-resource-ready"),params:c.object({html:c.string().describe("HTML content to load into the inner iframe."),sandbox:c.string().optional().describe("Optional override for the inner iframe's sandbox attribute."),csp:al.optional().describe("CSP configuration from resource metadata."),permissions:sl.optional().describe("Sandbox permissions from resource metadata.")})}),vy=c.object({method:c.literal("ui/notifications/tool-result"),params:Pr.describe("Standard MCP tool execution result.")}),Xp=c.object({toolInfo:c.object({id:wr.optional().describe("JSON-RPC id of the tools/call request."),tool:Lo.describe("Tool definition including name, inputSchema, etc.")}).optional().describe("Metadata of the tool call that instantiated this App."),theme:ty.optional().describe("Current color theme preference."),styles:dy.optional().describe("Style configuration for theming the app."),displayMode:Rn.optional().describe("How the UI is currently displayed."),availableDisplayModes:c.array(Rn).optional().describe("Display modes the host supports."),containerDimensions:c.union([c.object({height:c.number().describe("Fixed container height in pixels.")}),c.object({maxHeight:c.union([c.number(),c.undefined()]).optional().describe("Maximum container height in pixels.")})]).and(c.union([c.object({width:c.number().describe("Fixed container width in pixels.")}),c.object({maxWidth:c.union([c.number(),c.undefined()]).optional().describe("Maximum container width in pixels.")})])).optional().describe(`Container dimensions. Represents the dimensions of the iframe or other
 container holding the app. Specify either width or maxWidth, and either height or maxHeight.`),locale:c.string().optional().describe("User's language and region preference in BCP 47 format."),timeZone:c.string().optional().describe("User's timezone in IANA format."),userAgent:c.string().optional().describe("Host application identifier."),platform:c.union([c.literal("web"),c.literal("desktop"),c.literal("mobile")]).optional().describe("Platform type for responsive design decisions."),deviceCapabilities:c.object({touch:c.boolean().optional().describe("Whether the device supports touch input."),hover:c.boolean().optional().describe("Whether the device supports hover interactions.")}).optional().describe("Device input capabilities."),safeAreaInsets:c.object({top:c.number().describe("Top safe area inset in pixels."),right:c.number().describe("Right safe area inset in pixels."),bottom:c.number().describe("Bottom safe area inset in pixels."),left:c.number().describe("Left safe area inset in pixels.")}).optional().describe("Mobile safe area boundaries in pixels.")}).passthrough(),_y=c.object({method:c.literal("ui/notifications/host-context-changed"),params:Xp.describe("Partial context update containing only changed fields.")}),Ew=c.object({method:c.literal("ui/update-model-context"),params:c.object({content:c.array(Tr).optional().describe("Context content blocks (text, image, etc.)."),structuredContent:c.record(c.string(),c.unknown().describe("Structured content for machine-readable context data.")).optional().describe("Structured content for machine-readable context data.")})}),Rw=c.object({method:c.literal("ui/initialize"),params:c.object({appInfo:In.describe("App identification (name and version)."),appCapabilities:fy.describe("Features and capabilities this app provides."),protocolVersion:c.string().describe("Protocol version this app supports.")})}),yy=c.object({protocolVersion:c.string().describe('Negotiated protocol version string (e.g., "2025-11-21").'),hostInfo:In.describe("Host application identification and version."),hostCapabilities:py.describe("Features and capabilities provided by the host."),hostContext:Xp.describe("Rich context about the host environment.")}).passthrough(),by={target:"draft-2020-12"};async function Qp(e,t){let n=e["~standard"];if(n.jsonSchema)return n.jsonSchema[t](by);if(n.vendor==="zod"){let{z:o}=await Promise.resolve().then(()=>(kn(),Du));return o.toJSONSchema(e,{io:t})}throw Error(`Schema (vendor: ${n.vendor}) does not implement Standard JSON Schema (~standard.jsonSchema). Use a library that does (zod v4, ArkType, Valibot) or wrap your schema accordingly.`)}async function Yp(e,t,n=""){let o=await e["~standard"].validate(t);if(o.issues){let r=o.issues.map(i=>{let a=i.path?.map(s=>typeof s=="object"?s.key:s).join(".");return a?`${a}: ${i.message}`:i.message}).join("; ");throw Error(n+r)}return o.value}function cl(e){let t=document.documentElement;t.setAttribute("data-theme",e),t.style.colorScheme=e}function ul(e,t=document.documentElement){for(let[n,o]of Object.entries(e))o!==void 0&&t.style.setProperty(n,o)}var Fo=class Fo extends il{constructor(n,o={},r={autoResize:!0}){super(r);W(this,"_appInfo");W(this,"_capabilities");W(this,"options");W(this,"_hostCapabilities");W(this,"_hostInfo");W(this,"_hostContext");W(this,"_registeredTools",{});W(this,"_initializedSent",!1);W(this,"eventSchemas",{toolinput:sy,toolinputpartial:cy,toolresult:vy,toolcancelled:uy,hostcontextchanged:_y});W(this,"_everHadListener",new Set);W(this,"_toolHandlersInitialized",!1);W(this,"_onteardown");W(this,"_oncalltool");W(this,"_onlisttools");W(this,"sendOpenLink",this.openLink);this._appInfo=n,this._capabilities=o,this.options=r,r.allowUnsafeEval||c.config({jitless:!0}),this.setRequestHandler(Ir,i=>(console.log("Received ping:",i.params),{})),this.setEventHandler("hostcontextchanged",void 0)}_assertInitialized(n){if(this._initializedSent)return;let o=`[ext-apps] App.${n}() called before connect() completed the ui/initialize handshake. Await app.connect() before calling this method, or move data loading to an ontoolresult handler.`;if(this.options?.strict)throw Error(o);console.warn(`${o}. This will throw in a future release.`)}_assertHandlerTiming(n){if(!Fo.ONE_SHOT_EVENTS.has(n)||this._everHadListener.has(n)||(this._everHadListener.add(n),!this._initializedSent))return;let o=`[ext-apps] "${String(n)}" handler registered after connect() completed the ui/initialize handshake. The host may have already sent this notification. Register handlers before calling app.connect().`;if(this.options?.strict)throw Error(o);console.warn(o)}setEventHandler(n,o){o&&this._assertHandlerTiming(n),super.setEventHandler(n,o)}addEventListener(n,o){this._assertHandlerTiming(n),super.addEventListener(n,o)}onEventDispatch(n,o){n==="hostcontextchanged"&&(this._hostContext={...this._hostContext,...o})}registerCapabilities(n){if(this.transport)throw Error("Cannot register capabilities after transport is established");this._capabilities=Gp(this._capabilities,n)}registerTool(n,o,r){if(this._registeredTools[n])throw Error(`Tool ${n} is already registered`);let i=this,a=()=>{i._initializedSent&&i._capabilities.tools?.listChanged&&i.sendToolListChanged()},s=o.inputSchema!==void 0,u={title:o.title,description:o.description,inputSchema:o.inputSchema,outputSchema:o.outputSchema,annotations:o.annotations,_meta:o._meta,enabled:!0,enable(){this.enabled=!0,a()},disable(){this.enabled=!1,a()},update(l){Object.assign(this,l),a()},remove(){i._registeredTools[n]===u&&(delete i._registeredTools[n],a())},handler:async(l,p)=>{if(!u.enabled)throw Error(`Tool ${n} is disabled`);let m;if(s){let y=u.inputSchema,_=y?await Yp(y,l??{},`Invalid input for tool ${n}: `):l??{};m=await r(_,p)}else m=await r(p);return u.outputSchema&&!m.isError&&(m.structuredContent=await Yp(u.outputSchema,m.structuredContent,`Invalid output for tool ${n}: `)),m}};return this._registeredTools[n]=u,!this._capabilities.tools&&!this.transport&&this.registerCapabilities({tools:{listChanged:!0}}),this.ensureToolHandlersInitialized(),a(),u}ensureToolHandlersInitialized(){this._toolHandlersInitialized||(this._toolHandlersInitialized=!0,this.oncalltool=async(n,o)=>{let r=this._registeredTools[n.name];if(!r)throw Error(`Tool ${n.name} not found`);return r.handler(n.arguments,o)},this.onlisttools=async(n,o)=>({tools:await Promise.all(Object.entries(this._registeredTools).filter(([r,i])=>i.enabled).map(async([r,i])=>{let a={name:r,title:i.title,description:i.description,inputSchema:i.inputSchema?await Qp(i.inputSchema,"input"):{type:"object",properties:{}}};return i.outputSchema&&(a.outputSchema=await Qp(i.outputSchema,"output")),i.annotations&&(a.annotations=i.annotations),i._meta&&(a._meta=i._meta),a}))}))}async sendToolListChanged(n={}){this._assertInitialized("sendToolListChanged"),await this.notification({method:"notifications/tools/list_changed",params:n})}getHostCapabilities(){return this._hostCapabilities}getHostVersion(){return this._hostInfo}getHostContext(){return this._hostContext}get ontoolinput(){return this.getEventHandler("toolinput")}set ontoolinput(n){this.setEventHandler("toolinput",n)}get ontoolinputpartial(){return this.getEventHandler("toolinputpartial")}set ontoolinputpartial(n){this.setEventHandler("toolinputpartial",n)}get ontoolresult(){return this.getEventHandler("toolresult")}set ontoolresult(n){this.setEventHandler("toolresult",n)}get ontoolcancelled(){return this.getEventHandler("toolcancelled")}set ontoolcancelled(n){this.setEventHandler("toolcancelled",n)}get onhostcontextchanged(){return this.getEventHandler("hostcontextchanged")}set onhostcontextchanged(n){this.setEventHandler("hostcontextchanged",n)}get onteardown(){return this._onteardown}set onteardown(n){this.warnIfRequestHandlerReplaced("onteardown",this._onteardown,n),this._onteardown=n,this.replaceRequestHandler(my,(o,r)=>{if(!this._onteardown)throw Error("No onteardown handler set");return this._onteardown(o.params,r)})}get oncalltool(){return this._oncalltool}set oncalltool(n){this.warnIfRequestHandlerReplaced("oncalltool",this._oncalltool,n),this._oncalltool=n,this.replaceRequestHandler(Xu,(o,r)=>{if(!this._oncalltool)throw Error("No oncalltool handler set");return this._oncalltool(o.params,r)})}get onlisttools(){return this._onlisttools}set onlisttools(n){this.warnIfRequestHandlerReplaced("onlisttools",this._onlisttools,n),this._onlisttools=n,this.replaceRequestHandler(Yu,(o,r)=>{if(!this._onlisttools)throw Error("No onlisttools handler set");return this._onlisttools(o.params,r)})}assertCapabilityForMethod(n){switch(n){case"sampling/createMessage":if(!this._hostCapabilities?.sampling)throw Error(`Host does not support sampling (required for ${n})`);break}}assertRequestHandlerCapability(n){switch(n){case"tools/call":case"tools/list":if(!this._capabilities.tools)throw Error(`Client does not support tool capability (required for ${n})`);return;case"ping":case"ui/resource-teardown":return;default:throw Error(`No handler for method ${n} registered`)}}assertNotificationCapability(n){}assertTaskCapability(n){throw Error("Tasks are not supported in MCP Apps")}assertTaskHandlerCapability(n){throw Error("Task handlers are not supported in MCP Apps")}async callServerTool(n,o){if(this._assertInitialized("callServerTool"),typeof n=="string")throw Error(`callServerTool() expects an object as its first argument, but received a string ("${n}"). Did you mean: callServerTool({ name: "${n}", arguments: { ... } })?`);return await this.request({method:"tools/call",params:n},Pr,{onprogress:()=>{},resetTimeoutOnProgress:!0,...o})}async readServerResource(n,o){return this._assertInitialized("readServerResource"),await this.request({method:"resources/read",params:n},Bu,o)}async listServerResources(n,o){return this._assertInitialized("listServerResources"),await this.request({method:"resources/list",params:n},Fu,o)}async createSamplingMessage(n,o){this._assertInitialized("createSamplingMessage");let r=n.tools?tl:el;return await this.request({method:"sampling/createMessage",params:n},r,o)}sendMessage(n,o){return this._assertInitialized("sendMessage"),this.request({method:"ui/message",params:n},ay,o)}sendLog(n){return this.notification({method:"notifications/message",params:n})}updateModelContext(n,o){return this._assertInitialized("updateModelContext"),this.request({method:"ui/update-model-context",params:n},Oo,o)}openLink(n,o){return this._assertInitialized("openLink"),this.request({method:"ui/open-link",params:n},iy,o)}downloadFile(n,o){return this._assertInitialized("downloadFile"),this.request({method:"ui/download-file",params:n},oy,o)}requestTeardown(n={}){return this.notification({method:"ui/notifications/request-teardown",params:n})}requestDisplayMode(n,o){return this._assertInitialized("requestDisplayMode"),this.request({method:"ui/request-display-mode",params:n},hy,o)}sendSizeChanged(n){return this.notification({method:"ui/notifications/size-changed",params:n})}setupSizeChangedNotifications(){let n=!1,o=0,r=0,i=()=>{n||(n=!0,requestAnimationFrame(()=>{n=!1;let s=document.documentElement,u=s.style.height;s.style.height="max-content";let l=Math.ceil(s.getBoundingClientRect().height);s.style.height=u;let p=Math.ceil(window.innerWidth);(p!==o||l!==r)&&(o=p,r=l,this.sendSizeChanged({width:p,height:l}))}))};i();let a=new ResizeObserver(i);return a.observe(document.documentElement),a.observe(document.body),()=>a.disconnect()}async connect(n=new ol(window.parent,window.parent),o){if(this.transport)throw Error("App is already connected. Call close() before connecting again.");this._initializedSent=!1,await super.connect(n);try{let r=await this.request({method:"ui/initialize",params:{appCapabilities:this._capabilities,appInfo:this._appInfo,protocolVersion:X_}},yy,o);if(r===void 0)throw Error(`Server sent invalid initialize result: ${r}`);this._hostCapabilities=r.hostCapabilities,this._hostInfo=r.hostInfo,this._hostContext=r.hostContext,await this.notification({method:"ui/notifications/initialized"}),this._initializedSent=!0,this.options?.autoResize&&this.setupSizeChangedNotifications()}catch(r){throw this.close(),r}}};W(Fo,"ONE_SHOT_EVENTS",new Set(["toolinput","toolinputpartial","toolresult","toolcancelled"]));var Vo=Fo;var xy=Cr.object({isError:Cr.boolean().optional()}).passthrough(),Re=new Vo({name:"Codex Worker",version:"0.2.0"},{}),Ct="run",Or=[],lt=null,xe=null,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Ho=null,Bo=null,Jo=null,hl=Date.now(),ll=!1,Er=!0,Rr=0,dl="",be={chevron:'<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>',chevronDown:'<svg class="chev open" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>',terminal:'<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M4.75 6.25L7 8 4.75 9.75"/><path d="M8.5 9.75h2.75"/></svg>',folder:'<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.3 1.5h5.2A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z"/></svg>',doc:'<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.25h5l3 3v8.5A1.25 1.25 0 0 1 10.75 15h-6.5A1.25 1.25 0 0 1 3 13.75v-10.25A1.25 1.25 0 0 1 4.25 2.25Z"/><path d="M9 2.25v3h3"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>',search:'<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/></svg>',fileEdit:'<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3.25l3.25 3.25-6.75 6.75H2.75V10l6.75-6.75Z"/></svg>',arrowDown:'<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v9.5"/><path d="M4 8.75L8 12.75l4-4"/></svg>'};let selectedHeatmapDate="";
-let usageStats=null,usageOpen=!1,usagePeriod="all",usageLoading=!1,updateInfo=null,updateOpen=!1,updateChecking=!1,updateApplying=!1,updateNotice="",updateNoticeErr=!1;function fmtTok(e){if(typeof e!="number"||!Number.isFinite(e))return"0";let s=e<0?"-":"",a=Math.abs(e);if(a<1e3)return s+String(Math.round(a));let u=["K","M","B","T"],i=0,v=a/1e3;while(v>=999.95&&i<u.length-1){v/=1e3;i++}let d=v>=100?1:2;return`${s}${v.toFixed(d).replace(/\.0+$/,"").replace(/(\.\d*[1-9])0+$/,"$1")}${u[i]}`}async function fetchUsageStats(e=usagePeriod){usagePeriod=e,usageLoading=!0,Ee();try{let t=(await Re.callServerTool({name:"get_codex_usage",arguments:{period:e}}))?.structuredContent;t&&(usageStats=t)}catch{}finally{usageLoading=!1,Ee()}}async function fetchUpdateInfo(e=!1){if(updateChecking)return;updateChecking=!0,Ee();try{let t=(await Re.callServerTool({name:"check_codex_update",arguments:{force:e}}))?.structuredContent;t&&(updateInfo=t)}catch{}finally{updateChecking=!1,Ee()}}async function triggerApplyUpdate(){if(updateApplying)return;updateApplying=!0,updateNotice="",updateNoticeErr=!1,Ee();try{let e=await Re.callServerTool({name:"apply_codex_update",arguments:{}}),t=e?.structuredContent;t?.ok?(updateNoticeErr=!1,updateNotice=t.auto_reloading?"\u5DF2\u66F4\u65B0\u5E76\u6B63\u5728\u70ED\u91CD\u8F7DMCP\u670D\u52A1\uFF0C\u8BF7\u7A0D\u5019\u91CD\u65B0\u6253\u5F00\u9762\u677F":String(t.message||"\u5DF2\u66F4\u65B0\u5E76\u91CD\u88C5"),await fetchUpdateInfo(!0)):(updateNoticeErr=!0,updateNotice=String(t?.error||e?.content?.[0]?.text||"\u66F4\u65B0\u5931\u8D25"))}catch(e){updateNoticeErr=!0,updateNotice=String(e?.message||e||"\u66F4\u65B0\u8BF7\u6C42\u5931\u8D25")}finally{updateApplying=!1,Ee()}}function renderUpdatePanel(){let e=updateInfo,t=`<button class="icon-btn" id="recheck-update-btn"${updateChecking?" disabled":""}>${updateChecking?"\u68C0\u67E5\u4E2D...":"\u91CD\u65B0\u68C0\u67E5"}</button>`;if(!e)return`<div class="update-panel"><div class="usage-head"><strong>\u7248\u672C\u66F4\u65B0\u68C0\u67E5</strong><div class="update-actions">${t}</div></div><div class="empty-hint" style="padding:2px 0">${updateChecking?"\u6B63\u5728\u68C0\u67E5 GitHub \u66F4\u65B0...":"\u70B9\u51FB\u91CD\u65B0\u68C0\u67E5\u67E5\u770B\u8FDC\u7AEF\u7248\u672C"}</div></div>`;let n=e.local_short_commit||"unknown",o=e.remote_short_commit||"unknown",r=e.ok?(e.update_available?`\u53D1\u73B0\u65B0\u7248\u672C${typeof e.commits_behind=="number"?` (+${e.commits_behind})`:""}\uFF1A${n} \u2192 ${o}`:`\u5DF2\u662F\u6700\u65B0\u7248\u672C\uFF08${n}\uFF09`):`\u68C0\u67E5\u5931\u8D25\uFF1A${e.error||"unknown"}`,i=e.compare_url?`<button class="icon-btn" data-open-url="${ie(e.compare_url)}">GitHub \u5BF9\u6BD4</button>`:"",a=e.update_available?`<button class="update-btn" id="apply-update-btn"${!e.can_auto_update||updateApplying?" disabled":""} title="${e.can_auto_update?"":"未检测到本地可写 Git 源码目录"}">${updateApplying?"\u66F4\u65B0\u4E2D...":"\u7ACB\u5373\u66F4\u65B0"}</button>`:"",s=Array.isArray(e.recent_commits)&&e.recent_commits.length>0?`<ul class="update-commits">${e.recent_commits.slice(0,5).map(l=>`<li><code>${ie(String(l.sha||""))}</code> ${ie(String(l.message||""))}</li>`).join("")}</ul>`:"",u=updateNotice?`<div class="update-msg${updateNoticeErr?" is-err":""}">${ie(updateNotice)}</div>`:"";return`<div class="update-panel"><div class="usage-head"><strong>${ie(String(e.repo||"codex-worker"))}@${ie(String(e.branch||"main"))}</strong><div class="update-actions">${i}${t}${a}</div></div><div>${ie(r)}</div>${s}${u}</div>`}
+let usageStats=null,usageOpen=!1,usagePeriod="all",usageLoading=!1,updateInfo=null,updateOpen=!1,updateChecking=!1,updateApplying=!1,updateNotice="",updateNoticeErr=!1;function fmtTok(e){if(typeof e!="number"||!Number.isFinite(e))return"0";let s=e<0?"-":"",a=Math.abs(e);if(a<1e3)return s+String(Math.round(a));let u=["K","M","B","T"],i=0,v=a/1e3;while(v>=999.95&&i<u.length-1){v/=1e3;i++}let d=v>=100?1:2;return`${s}${v.toFixed(d).replace(/\.0+$/,"").replace(/(\.\d*[1-9])0+$/,"$1")}${u[i]}`}async function fetchUsageStats(e=usagePeriod){usagePeriod=e,usageLoading=!0,Ee();try{let t=(await Re.callServerTool({name:"get_codex_usage",arguments:{period:e}}))?.structuredContent;t&&(usageStats=t)}catch{}finally{usageLoading=!1,Ee()}}async function fetchUpdateInfo(e=!1){if(updateChecking)return;updateChecking=!0,Ee();try{let t=(await Re.callServerTool({name:"check_codex_update",arguments:{force:e}}))?.structuredContent;t&&(updateInfo=t)}catch{}finally{updateChecking=!1,Ee()}}async function triggerApplyUpdate(){if(updateApplying)return;updateApplying=!0,updateNotice="",updateNoticeErr=!1,Ee();try{let e=await Re.callServerTool({name:"apply_codex_update",arguments:{}}),t=e?.structuredContent;t?.ok?(updateNoticeErr=!1,updateNotice=t.auto_reloading?"\u5DF2\u66F4\u65B0\u5E76\u6B63\u5728\u70ED\u91CD\u8F7DMCP\u670D\u52A1\uFF0C\u8BF7\u7A0D\u5019\u91CD\u65B0\u6253\u5F00\u9762\u677F":String(t.message||"\u5DF2\u66F4\u65B0\u5E76\u91CD\u88C5"),await fetchUpdateInfo(!0)):(updateNoticeErr=!0,updateNotice=String(t?.error||e?.content?.[0]?.text||"\u66F4\u65B0\u5931\u8D25"))}catch(e){updateNoticeErr=!0,updateNotice=String(e?.message||e||"\u66F4\u65B0\u8BF7\u6C42\u5931\u8D25")}finally{updateApplying=!1,Ee()}}
+
+function renderUpdatePanel() {
+  const info = updateInfo;
+  const recheck = `<button class="icon-btn" id="recheck-update-btn"${updateChecking ? " disabled" : ""}>${updateChecking ? "检查中…" : "重新检查"}</button>`;
+  let repo = "", compare = "", apply = "", status = "", commits = "";
+  if (info) {
+    repo = `<code class="update-repo">${ie(String(info.repo || "codex-worker"))}@${ie(String(info.branch || "main"))}</code>`;
+    if (info.compare_url) {
+      compare = `<button class="icon-btn" data-open-url="${ie(info.compare_url)}">GitHub 对比</button>`;
+    }
+    if (info.update_available) {
+      apply = `<button class="update-btn" id="apply-update-btn"${!info.can_auto_update || updateApplying ? " disabled" : ""}${info.can_auto_update ? "" : ' title="未检测到本地可写 Git 源码目录"'}>${updateApplying ? "更新中…" : "立即更新"}</button>`;
+    }
+    const local = info.local_short_commit || "unknown";
+    const remote = info.remote_short_commit || "unknown";
+    const behind = typeof info.commits_behind === "number" ? ` (+${info.commits_behind})` : "";
+    const message = !info.ok ? `检查失败：${info.error || "unknown"}`
+      : info.update_available ? `发现新版本${behind}：${local} → ${remote}`
+      : `已是最新版本（${local}）`;
+    const tone = !info.ok ? "status-error" : info.update_available ? "is-available" : "status-done";
+    status = `<div class="update-status ${tone}" role="status">${ie(message)}</div>`;
+    if (Array.isArray(info.recent_commits) && info.recent_commits.length) {
+      commits = `<ul class="update-commits">${info.recent_commits.slice(0, 5).map(commit =>
+        `<li><code>${ie(String(commit.sha || ""))}</code><span>${ie(String(commit.message || ""))}</span></li>`
+      ).join("")}</ul>`;
+    }
+  } else {
+    status = `<div class="empty-hint" role="status">${updateChecking ? "正在检查 GitHub 更新…" : "点击重新检查查看远程版本"}</div>`;
+  }
+  const notice = updateNotice
+    ? `<div class="update-msg status-${updateNoticeErr ? "error" : "done"}" role="status">${ie(updateNotice)}</div>`
+    : "";
+  return `<div class="update-panel" role="region" aria-label="版本更新">
+    <div class="update-head"><strong>版本更新</strong>${repo}</div>
+    <div class="update-actions">${compare}${recheck}${apply}</div>
+    ${status}${notice}${commits}
+  </div>`;
+}
+
 function renderHeatmap(hm) {
   if (!Array.isArray(hm?.days) || !hm.days.length) return "";
 
@@ -904,11 +814,14 @@ function renderHeatmap(hm) {
     }
   }
 
-  const weekdays = ["一", "二", "三", "四", "五", "六", "日"].map(day => `<span>周${day}</span>`).join("");
+  const weekdays = ["一", "", "三", "", "五", "", "日"].map(day => `<span>${day}</span>`).join("");
   const legend = [0, 1, 2, 3, 4].map(level => `<span class="hm-l${level}" aria-hidden="true"></span>`).join("");
   return `<div class="heatmap-box">
     <div class="heatmap-head">
-      <strong>历史用量热力图</strong>
+      <div class="heatmap-heading">
+        <strong>历史用量热力图</strong>
+        <span class="heatmap-summary">${fmtTok(hm.active_days)} 天活跃 · 峰值 ${fmtTok(hm.max_tokens)}</span>
+      </div>
       <div class="heatmap-legend">少${legend}多</div>
     </div>
     <div class="heatmap-body">
@@ -918,48 +831,394 @@ function renderHeatmap(hm) {
     ${detail}
   </div>`;
 }
-function renderUsagePanel(){let e=[["all","\u5168\u90E8"],["today","\u4ECA\u65E5"],["7d","7\u5929"],["30d","30\u5929"]].map(([a,s])=>`<button class="usage-pill${usagePeriod===a?" active":""}" data-usage-period="${a}">${s}</button>`).join("");if(!usageStats)return`<div class="usage-panel"><div class="usage-head"><strong>\u6A21\u578B\u7528\u91CF\u7EDF\u8BA1</strong><div class="usage-periods">${e}</div></div><div class="empty-hint" style="padding:4px 0">${usageLoading?"\u6B63\u5728\u7EDF\u8BA1...":"\u6682\u65E0\u7528\u91CF\u6570\u636E"}</div></div>`;let t=usageStats.totals||{},n=usageStats.today||{},o=typeof t.cache_hit_rate=="number"?`${t.cache_hit_rate}%`:"N/A",r=Array.isArray(usageStats.by_model)?usageStats.by_model:[],i=r.length===0?'<div class="empty-hint" style="padding:4px 0">\u8BE5\u65F6\u95F4\u6BB5\u6682\u65E0\u8BB0\u5F55</div>':`<table class="usage-table"><thead><tr><th>\u6A21\u578B</th><th>\u6B21\u6570</th><th>Input</th><th>Cached</th><th>Output</th><th>Reasoning</th><th>\u603B\u8BA1</th></tr></thead><tbody>${r.map(a=>{let s=typeof a.cache_hit_rate=="number"?` (${a.cache_hit_rate}%)`:"";return`<tr><td>${ie(String(a.model||"unknown"))}</td><td>${a.runs||0}</td><td>${fmtTok(a.input_tokens)}</td><td>${fmtTok(a.cached_input_tokens)}${s}</td><td>${fmtTok(a.output_tokens)}</td><td>${fmtTok(a.reasoning_output_tokens)}</td><td>${fmtTok(a.total_tokens)}</td></tr>`}).join("")}</tbody></table>`;return`<div class="usage-panel"><div class="usage-head"><strong>\u6A21\u578B\u7528\u91CF\u7EDF\u8BA1</strong><div class="usage-periods">${e}</div></div><div class="usage-kpis"><div class="usage-kpi"><div class="usage-kpi-label">\u5468\u671F\u603B\u8BA1</div><div class="usage-kpi-val" title="${(t.total_tokens||0).toLocaleString()} tok">${fmtTok(t.total_tokens)}</div></div><div class="usage-kpi"><div class="usage-kpi-label">\u4ECA\u65E5\u6D88\u8017</div><div class="usage-kpi-val" title="${(n.total_tokens||0).toLocaleString()} tok">${fmtTok(n.total_tokens)}</div></div><div class="usage-kpi"><div class="usage-kpi-label">\u7F13\u5B58\u547D\u4E2D\u7387</div><div class="usage-kpi-val">${o}</div></div><div class="usage-kpi"><div class="usage-kpi-label">\u8FD0\u884C\u6B21\u6570</div><div class="usage-kpi-val">${t.runs||0}</div></div></div>${renderHeatmap(usageStats.heatmap)}${i}</div>`}function Zn(e){let t=Math.max(0,Math.round(e));if(t<60)return`${t}s`;let n=Math.floor(t/60),o=t%60;return`${n}m ${o}s`}function $y(e,t){if(e)return`${fmtTok(e.input_tokens)} in \xB7 ${fmtTok(e.cached_input_tokens)} cached \xB7 ${fmtTok(e.output_tokens)} out`;return typeof t=="number"?`${fmtTok(t)} tok`:null}function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}`).join("|")}function ky(e,t){if(e.startsWith("file://"))return e;let n=e;!e.startsWith("/")&&!/^[A-Za-z]:[\\/]/.test(e)&&(n=`${t.replace(/[\\/]+$/,"")}/${e.replace(/^[\\/]+/,"")}`);let o=n.replace(/\\/g,"/");return o.startsWith("/")?`file://${o}`:`file:///${o}`}function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl(){if(!(!lt||ll)){ll=!0;try{let t=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:lt,since_seq:ct}}))?.structuredContent;if(!t)return;let n=xe?.status,o=xe?.tokens_used??null,r=xe?.error??null,i=ct,a=xe?.result??null,s=Array.isArray(t.events)?t.events:[];xe=t,s.length>0&&nf(s),typeof t.latest_seq=="number"&&(ct=t.latest_seq);let u=s.length>0||t.status!==n||(t.tokens_used??null)!==o||(t.error??null)!==r||ct!==i||JSON.stringify(t.result??null)!==JSON.stringify(a);t.status!=="running"&&(Wo(),Ct==="panel"&&n==="running"&&vl()),u&&Ee()}catch{}finally{ll=!1}}}function af(){Wo(),!(!lt||!xe||xe.status!=="running")&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}async function vl(){try{let t=(await Re.callServerTool({name:"list_runs",arguments:{limit:20}}))?.structuredContent;if(Array.isArray(t?.runs)){let n=tf(t.runs);if(n===dl)return;dl=n,Or=t.runs,Ee()}}catch{}}async function sf(e){lt=e,Nr=[],Un=new Map,ut=new Set,Dn=new Map,ct=0;try{let n=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:e,since_seq:0}}))?.structuredContent;n&&(of(n),Ee(),n.status==="running"?af():Wo())}catch{Ee()}}async function jy(e){let t=xe?.cwd||".",n=ky(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse" style="color:var(--color-text-info,#58a6ff)"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
+
+function renderUsagePanel() {
+  const periods = [["all", "全部"], ["today", "今日"], ["7d", "7天"], ["30d", "30天"]];
+  const controls = periods.map(([period, label]) => {
+    const active = usagePeriod === period;
+    return `<button class="usage-pill${active ? " active" : ""}" data-usage-period="${period}" aria-pressed="${active}">${label}</button>`;
+  }).join("");
+  const head = `<div class="usage-head">
+    <strong>模型用量统计</strong>
+    <div class="usage-periods" role="group" aria-label="统计周期">${controls}</div>
+  </div>`;
+
+  let contents = `<div class="empty-hint" role="status">${usageLoading ? "正在统计…" : "暂无用量数据"}</div>`;
+  if (usageStats) {
+    const totals = usageStats.totals || {};
+    const today = usageStats.today || {};
+    const indicators = [
+      ["周期总计", fmtTok(totals.total_tokens), `${(totals.total_tokens || 0).toLocaleString("en-US")} tok`],
+      ["今日消耗", fmtTok(today.total_tokens), `${(today.total_tokens || 0).toLocaleString("en-US")} tok`],
+      ["缓存命中率", typeof totals.cache_hit_rate === "number" ? `${totals.cache_hit_rate}%` : "N/A"],
+      ["运行次数", (totals.runs || 0).toLocaleString()]
+    ];
+    const kpis = indicators.map(([label, value, title]) => `<div class="usage-kpi">
+      <div class="usage-kpi-label">${label}</div>
+      <div class="usage-kpi-val"${title ? ` title="${title}"` : ""}>${value}</div>
+    </div>`).join("");
+    const models = Array.isArray(usageStats.by_model) ? usageStats.by_model : [];
+    const breakdown = models.length ? `<div class="usage-table-wrap" tabindex="0" role="region" aria-label="模型用量明细">
+      <table class="usage-table">
+        <thead><tr><th scope="col">模型</th><th scope="col">次数</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Reasoning</th><th scope="col">总计</th></tr></thead>
+        <tbody>${models.map(model => {
+          const rate = typeof model.cache_hit_rate === "number" ? ` (${model.cache_hit_rate}%)` : "";
+          return `<tr><td>${ie(String(model.model || "unknown"))}</td><td>${model.runs || 0}</td><td>${fmtTok(model.input_tokens)}</td><td>${fmtTok(model.cached_input_tokens)}${rate}</td><td>${fmtTok(model.output_tokens)}</td><td>${fmtTok(model.reasoning_output_tokens)}</td><td>${fmtTok(model.total_tokens)}</td></tr>`;
+        }).join("")}</tbody>
+      </table>
+    </div>` : '<div class="empty-hint">该时间段暂无记录</div>';
+    contents = `<div class="usage-kpis">${kpis}</div>${renderHeatmap(usageStats.heatmap)}${breakdown}`;
+  }
+  return `<div class="usage-panel" role="region" aria-label="模型用量统计" aria-busy="${usageLoading}">${head}${contents}</div>`;
+}
+
+function Zn(e){let t=Math.max(0,Math.round(e));if(t<60)return`${t}s`;let n=Math.floor(t/60),o=t%60;return`${n}m ${o}s`}
+function $y(usage, tokensUsed) {
+  if (!usage) return typeof tokensUsed === "number" ? `${fmtTok(tokensUsed)} tok` : null;
+  const hitRate = usage.input_tokens > 0
+    ? ` (${((usage.cached_input_tokens || 0) / usage.input_tokens * 100).toFixed(1)}%)`
+    : "";
+  return `${fmtTok(usage.input_tokens)} in · ${fmtTok(usage.cached_input_tokens)} cached${hitRate} · ${fmtTok(usage.output_tokens)} out`;
+}
+function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}`).join("|")}function ky(e,t){if(e.startsWith("file://"))return e;let n=e;!e.startsWith("/")&&!/^[A-Za-z]:[\\/]/.test(e)&&(n=`${t.replace(/[\\/]+$/,"")}/${e.replace(/^[\\/]+/,"")}`);let o=n.replace(/\\/g,"/");return o.startsWith("/")?`file://${o}`:`file:///${o}`}function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl(){if(!(!lt||ll)){ll=!0;try{let t=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:lt,since_seq:ct}}))?.structuredContent;if(!t)return;let n=xe?.status,o=xe?.tokens_used??null,r=xe?.error??null,i=ct,a=xe?.result??null,s=Array.isArray(t.events)?t.events:[];xe=t,s.length>0&&nf(s),typeof t.latest_seq=="number"&&(ct=t.latest_seq);let u=s.length>0||t.status!==n||(t.tokens_used??null)!==o||(t.error??null)!==r||ct!==i||JSON.stringify(t.result??null)!==JSON.stringify(a);t.status!=="running"&&(Wo(),Ct==="panel"&&n==="running"&&vl()),u&&Ee()}catch{}finally{ll=!1}}}function af(){Wo(),!(!lt||!xe||xe.status!=="running")&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}async function vl(){try{let t=(await Re.callServerTool({name:"list_runs",arguments:{limit:20}}))?.structuredContent;if(Array.isArray(t?.runs)){let n=tf(t.runs);if(n===dl)return;dl=n,Or=t.runs,Ee()}}catch{}}async function sf(e){lt=e,Nr=[],Un=new Map,ut=new Set,Dn=new Map,ct=0;try{let n=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:e,since_seq:0}}))?.structuredContent;n&&(of(n),Ee(),n.status==="running"?af():Wo())}catch{Ee()}}async function jy(e){let t=xe?.cwd||".",n=ky(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse status-running" aria-hidden="true"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
 
 ${o.output}`:`$ ${o.command}`,f=i?`<pre class="step-output">${ie(_)}</pre>`:"";return`<div class="step-item">
-      <button class="${l}" data-toggle-cmd="${ie(r)}" title="${ie(o.command)}">
+      <button class="${l}" data-toggle-cmd="${ie(r)}" aria-expanded="${i}" title="${ie(o.command)}">
         ${p}${m}<span class="${y}">${ie(u.label)}</span>
       </button>
       ${f}
-    </div>`}if(e.kind==="file_change")return`<div class="file-row">${(e.changes||[]).map(i=>{let a=zy(i.path,n);return`<button class="file-link" data-open-file="${ie(i.path)}" title="\u6253\u5F00 ${ie(i.path)}">${Ty(i.kind)}<span>${ie(a)}</span></button>`}).join("")}</div>`;if(e.kind==="error"||e.kind==="log"){let o=String(e.message||e.text||"");return`<div class="log-error">${ie(o)}</div>`}return""}function Oy(e){let t=e.result;if(!t||e.status==="running")return"";if(typeof t=="string")return`<div class="handoff"><div class="handoff-summary">${ml(t)}</div></div>`;let n=t.summary?`<div class="handoff-summary">${ml(t.summary)}</div>`:"",o=Array.isArray(t.verification)&&t.verification.length>0?`<div class="verify-list">${t.verification.map(a=>{let s=a.passed?"exit-ok":"exit-fail",u=a.passed?"PASS":"FAIL",l=a.notes?`<span class="verify-note">${ie(a.notes)}</span>`:"";return`<div class="verify-item"><span class="exit-badge ${s}">${u}</span><span class="verify-cmd">${ie(a.command)}</span>${l}</div>`}).join("")}</div>`:"",r=Array.isArray(t.changed_files)&&t.changed_files.length>0?`<div class="file-row">${t.changed_files.map(a=>`<button class="file-link" data-open-file="${ie(a)}" title="\u5728\u4FA7\u8FB9\u680F\u6253\u5F00">${ie(a)}</button>`).join("")}</div>`:"",i=Array.isArray(t.risks)&&t.risks.length>0?`<ul class="risks">${t.risks.map(a=>`<li>${ie(a)}</li>`).join("")}</ul>`:"";return!n&&!o&&!r&&!i?"":`<div class="handoff">${n}${o}${r}${i}</div>`}function Ee(){let e=document.getElementById("root");if(!e)return;let t=document.getElementById("timeline-box");t&&(Rr=t.scrollTop,Er=t.scrollHeight-t.scrollTop-t.clientHeight<36),e.className=Ct==="panel"?"app is-panel":"app is-inline";let n=Ct==="panel"?`<div class="panel-bar">
-          <button class="icon-btn" id="refresh-runs-btn">\u5237\u65B0</button>
-          <button class="icon-btn${usageOpen?" active":""}" id="toggle-usage-btn">\u7528\u91CF</button>
-          <button class="icon-btn${updateOpen?" active":""}${updateInfo?.update_available?" has-update":""}" id="toggle-update-btn">${updateInfo?.update_available?'<span class="update-dot"></span>':""}${updateInfo?.update_available?"\u6709\u66F4\u65B0":"\u66F4\u65B0"}</button>
-          ${Or.length===0?'<span class="empty-hint" style="padding:2px 4px">\u6682\u65E0\u8FD0\u884C\u8BB0\u5F55</span>':Or.map(N=>{let j=N.run_id===lt?" active":"",E=N.status==="running"?"dot pulse":"dot",L=N.status==="running"?"color:var(--color-text-info,#58a6ff)":N.status==="done"?"color:var(--color-text-success,#3fb950)":"color:var(--color-text-danger,#f85149)",Pe=N.run_id.slice(9);return`<button class="run-tab${j}" data-select-run="${ie(N.run_id)}"><span class="${E}" style="${L}"></span>${ie(Pe)}</button>`}).join("")}
-        </div>${usageOpen?renderUsagePanel():""}${updateOpen?renderUpdatePanel():""}`:"";if(!xe){e.innerHTML=`${n}<div class="empty-hint">\u9009\u62E9\u6216\u542F\u52A8\u4E00\u4E2A Codex Worker \u4EFB\u52A1\u4EE5\u67E5\u770B\u5B9E\u65F6\u8FC7\u7A0B\u8F93\u51FA\u3002</div>`,ef();return}let o=xe,r=typeof o.duration_sec=="number"?o.duration_sec:typeof o.elapsed_sec=="number"?o.elapsed_sec:0,i=o.status==="running"?`\u8FD0\u884C\u4E2D ${Zn(r)}`:o.status==="done"?`\u7528\u65F6 ${Zn(r)}`:o.status==="cancelled"?`\u5DF2\u53D6\u6D88 (${Zn(r)})`:`\u6267\u884C\u5931\u8D25 (${Zn(r)})`,a=o.status==="running"?'<span class="dot pulse" style="color:var(--color-text-info,#58a6ff)"></span>':"",s=[];o.source==="cli"&&s.push("CLI"),o.model&&s.push(o.model),s.push(`${o.mode} \xB7 ${o.config_mode}`),o.worktree?.branch&&s.push(o.worktree.branch);let u=$y(o.usage,o.tokens_used);u&&s.push(u);let l=s.map(N=>`<span>${ie(N)}</span>`).join('<span class="meta-sep">\xB7</span>'),p=o.status==="running"?'<button class="stop-link" id="stop-run-btn">\u505C\u6B62</button>':"",m=o.prompt_preview?`<div class="prompt-strip${Cn?" expanded":""}" id="prompt-toggle" title="\u70B9\u51FB\u5C55\u5F00/\u6536\u8D77\u4EFB\u52A1\u6307\u4EE4">${Cn?be.chevronDown:be.chevron}<span class="prompt-strip-text">${ie(o.prompt_preview)}</span></div>`:"",y=Sy(Nr),_=(()=>{for(let N=y.length-1;N>=0;N--)if(y[N].type==="group")return N;return-1})(),f=y.length===0?`<div class="empty-hint">${o.status==="running"?"\u6B63\u5728\u7B49\u5F85 Codex \u8F93\u51FA...":"\u6682\u65E0\u4E2D\u95F4\u8FC7\u7A0B\u8BB0\u5F55\u3002"}</div>`:y.map((N,j)=>{if(N.type==="commentary")return`<div class="commentary">${ml(N.text)}</div>`;let{icon:E,title:L,hasRunning:Pe}=wy(N.events),Mn=Pe||j===_||N.events.length<=4,Mt=Dn.has(N.id)?Dn.get(N.id):Mn,cf=Mt?`<div class="group-rail">${N.events.map((uf,lf)=>Py(uf,lf,o.cwd)).join("")}</div>`:"";return`<div class="group">
-              <button class="group-header" data-toggle-group="${ie(N.id)}" data-current-open="${Mt?"1":"0"}">
-                ${E}<span class="group-header-label">${ie(L)}</span>${Mt?be.chevronDown:be.chevron}
-              </button>
-              ${cf}
-            </div>`}).join(""),b=An?`<div class="timeline-wrap">
-        <div class="timeline" id="timeline-box">${f}</div>
-        <button class="jump-circle-btn" id="jump-latest-btn" title="\u56DE\u5230\u5E95\u90E8" style="display:${Er?"none":"inline-flex"}">${be.arrowDown}</button>
-      </div>`:"";e.innerHTML=`${n}<div class="shell">
-    <div class="trace-header">
-      <button class="trace-toggle${o.status==="error"?" is-error":""}" id="trace-toggle-btn">
-        ${a}<span id="elapsed-timer">${ie(i)}</span>${An?be.chevronDown:be.chevron}
-      </button>
-      <div class="trace-meta">${l}${p}</div>
+    </div>`}if(e.kind==="file_change")return`<div class="file-row">${(e.changes||[]).map(i=>{let a=zy(i.path,n);return`<button class="file-link" data-open-file="${ie(i.path)}" title="\u6253\u5F00 ${ie(i.path)}">${Ty(i.kind)}<span>${ie(a)}</span></button>`}).join("")}</div>`;if(e.kind==="error"||e.kind==="log"){let o=String(e.message||e.text||"");return`<div class="log-error">${ie(o)}</div>`}return""}
+
+function Oy(run) {
+  const result = run.result;
+  if (!result || run.status === "running") return "";
+
+  const summary = typeof result === "string" ? result : result.summary;
+  const sections = [];
+  if (summary) {
+    sections.push(`<section><h3 class="handoff-label">执行摘要</h3><div class="handoff-summary">${ml(summary)}</div></section>`);
+  }
+  if (Array.isArray(result.verification) && result.verification.length) {
+    const checks = result.verification.map(check => `<div class="verify-item">
+      <span class="exit-badge ${check.passed ? "exit-ok" : "exit-fail"}">${check.passed ? "PASS" : "FAIL"}</span>
+      <span class="verify-cmd">${ie(check.command)}</span>
+      ${check.notes ? `<span class="verify-note">${ie(check.notes)}</span>` : ""}
+    </div>`).join("");
+    sections.push(`<section><h3 class="handoff-label">验证检查</h3><div class="verify-list">${checks}</div></section>`);
+  }
+  if (Array.isArray(result.changed_files) && result.changed_files.length) {
+    const cwd = run.cwd || "";
+    const kinds = new Map();
+    for (const event of Nr) {
+      if (event.kind !== "file_change") continue;
+      for (const change of event.changes || []) {
+        if (change.kind) kinds.set(zy(change.path, cwd), change.kind);
+      }
+    }
+    const files = result.changed_files.map(path => {
+      const kind = kinds.get(zy(path, cwd));
+      return `<button class="file-link" data-open-file="${ie(path)}" title="打开 ${ie(path)}">${kind ? Ty(kind) : ""}<span>${ie(path)}</span></button>`;
+    }).join("");
+    sections.push(`<section><h3 class="handoff-label">变更文件</h3><div class="file-row">${files}</div></section>`);
+  }
+  if (Array.isArray(result.risks) && result.risks.length) {
+    sections.push(`<section><h3 class="handoff-label">风险提示</h3><ul class="risks">${result.risks.map(risk => `<li>${ie(risk)}</li>`).join("")}</ul></section>`);
+  }
+  return sections.length ? `<div class="handoff">${sections.join("")}</div>` : "";
+}
+
+const panelIcons = {
+  brand: '<path d="m8 1.75 5.5 3.125v6.25L8 14.25l-5.5-3.125v-6.25L8 1.75Z"/><path d="m2.75 5 5.25 3 5.25-3M8 8v6"/>',
+  usage: '<path d="M2.5 2.75v10.5h11M5.5 10.5V7.75M8.5 10.5v-5M11.5 10.5v-7"/>',
+  update: '<path d="M8 10.5v-8m-3 3 3-3 3 3M3 10v2.25A1.25 1.25 0 0 0 4.25 13.5h7.5A1.25 1.25 0 0 0 13 12.25V10"/>',
+  refresh: '<path d="M13.5 3v3.5H10M13.25 6.25a5.5 5.5 0 1 0 .05 3.4"/>'
+};
+
+function panelIcon(name) {
+  return `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${panelIcons[name]}</svg>`;
+}
+
+function formatRunLabel(runId, now = new Date()) {
+  const match = /^(\d{4})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-([01]\d|2[0-3])([0-5]\d)[0-5]\d-([a-z\d]{6})$/i.exec(runId);
+  if (!match) return runId;
+
+  const [, year, month, day, hour, minute, suffix] = match;
+  const today = now.getFullYear() === Number(year) && now.getMonth() + 1 === Number(month) && now.getDate() === Number(day);
+  return today ? `${hour}:${minute} · ${suffix.slice(0, 4)}` : `${month}-${day} ${hour}:${minute}`;
+}
+
+function statusTone(status) {
+  return ["running", "done", "error", "cancelled"].includes(status) ? status : "unknown";
+}
+
+function renderPanelHeader() {
+  const running = Or.filter(run => run.status === "running").length;
+  const hasUpdate = updateInfo?.update_available;
+  const tabs = Or.map(run => {
+    const active = run.run_id === lt;
+    const status = statusTone(run.status);
+    return `<button class="run-tab status-${status}${active ? " active" : ""}" data-select-run="${ie(run.run_id)}" title="${ie(run.run_id)}" aria-pressed="${active}">
+      <span class="dot${status === "running" ? " pulse" : ""}" aria-hidden="true"></span>
+      <span class="run-tab-label">${ie(formatRunLabel(run.run_id))}</span>
+      ${run.source === "cli" ? '<span class="run-source">CLI</span>' : ""}
+    </button>`;
+  }).join("");
+  return `<header class="panel-topbar">
+    <div class="panel-brand">${panelIcon("brand")}<span class="panel-title">Codex Worker</span>
+      <span class="panel-count${running ? " is-active" : ""}">${running ? `运行中 ${running}` : `${Or.length} 条记录`}</span>
     </div>
-    ${m}
-    ${b}
-    ${Oy(o)}
-  </div>`,ef();let S=document.getElementById("timeline-box");S&&(Er&&o.status==="running"?(S.scrollTop=S.scrollHeight,Rr=S.scrollTop):S.scrollTop=Rr,fl(S))}function fl(e){let t=document.getElementById("jump-latest-btn");if(!t)return;let n=e.scrollHeight-e.clientHeight>24,o=e.scrollHeight-e.scrollTop-e.clientHeight<36;t.style.display=n&&!o?"inline-flex":"none"}function ef(){
+    <div class="panel-tools" role="group" aria-label="面板操作">
+      <button class="icon-btn${usageOpen ? " active" : ""}" id="toggle-usage-btn" aria-expanded="${usageOpen}">${panelIcon("usage")}用量</button>
+      <button class="icon-btn${updateOpen ? " active" : ""}${hasUpdate ? " has-update" : ""}" id="toggle-update-btn" aria-expanded="${updateOpen}">${panelIcon("update")}${hasUpdate ? '<span class="update-dot" aria-hidden="true"></span>有更新' : "更新"}</button>
+      <button class="icon-btn" id="refresh-runs-btn">${panelIcon("refresh")}刷新</button>
+    </div>
+  </header>
+  <div class="run-strip" role="group" aria-label="运行记录">${tabs || '<span class="empty-hint">暂无运行记录</span>'}</div>
+  ${usageOpen ? renderUsagePanel() : updateOpen ? renderUpdatePanel() : ""}`;
+}
+
+function renderRunHeader(run) {
+  const status = statusTone(run.status);
+  const elapsed = typeof run.duration_sec === "number" ? run.duration_sec : run.elapsed_sec;
+  const time = Zn(typeof elapsed === "number" ? elapsed : 0);
+  const label = {running: `运行中 ${time}`, done: `用时 ${time}`, cancelled: `已取消 (${time})`}[status]
+    || `执行失败 (${time})`;
+  const mode = [run.mode, run.config_mode].filter(Boolean).join(" / ");
+  const worktree = run.worktree?.branch || run.worktree?.path;
+  const chips = [
+    [run.source === "cli" ? "CLI" : null, " is-cli"],
+    [run.model, ""],
+    [mode, ""],
+    [worktree, ""],
+    [$y(run.usage, run.tokens_used), " is-tokens"]
+  ].filter(([value]) => value).map(([value, style]) => `<span class="meta-chip${style}">${ie(value)}</span>`).join("");
+  return `<div class="run-header">
+    <div class="trace-header">
+      <button class="trace-toggle status-${status}" id="trace-toggle-btn" aria-expanded="${An}">
+        <span class="dot${status === "running" ? " pulse" : ""}" aria-hidden="true"></span>
+        <span id="elapsed-timer">${ie(label)}</span>${An ? be.chevronDown : be.chevron}
+      </button>
+      ${status === "running" ? '<button class="stop-link" id="stop-run-btn">停止</button>' : ""}
+    </div>
+    <div class="trace-meta">${chips}</div>
+  </div>`;
+}
+
+function renderPrompt(prompt) {
+  if (!prompt) return "";
+  const text = ie(prompt);
+  return `<button class="prompt-strip${Cn ? " expanded" : ""}" id="prompt-toggle" aria-expanded="${Cn}" title="点击展开/收起任务指令">
+    ${be.chevron}<span class="prompt-strip-body">
+      <span class="prompt-strip-preview" aria-hidden="${Cn}">${text}</span>
+      <span class="prompt-strip-content"><span class="prompt-strip-text" aria-hidden="${!Cn}">${text}</span></span>
+    </span>
+  </button>`;
+}
+
+function renderTimeline(run) {
+  if (!An) return "";
+  const groups = Sy(Nr);
+  const lastGroup = groups.findLastIndex(group => group.type === "group");
+  const entries = groups.map((group, index) => {
+    if (group.type === "commentary") return `<div class="commentary">${ml(group.text)}</div>`;
+    const {icon, title, hasRunning} = wy(group.events);
+    const open = Dn.get(group.id) ?? (hasRunning || index === lastGroup || group.events.length <= 4);
+    return `<div class="group">
+      <button class="group-header" data-toggle-group="${ie(group.id)}" data-current-open="${open ? "1" : "0"}" aria-expanded="${open}">
+        ${icon}<span class="group-header-label">${ie(title)}</span>${open ? be.chevronDown : be.chevron}
+      </button>
+      ${open ? `<div class="group-rail">${group.events.map((event, i) => Py(event, i, run.cwd)).join("")}</div>` : ""}
+    </div>`;
+  }).join("");
+  const empty = run.status === "running" ? "正在等待 Codex 输出…" : "暂无中间过程记录。";
+  return `<div class="timeline-wrap">
+    <div class="timeline" id="timeline-box">${entries || `<div class="empty-hint">${empty}</div>`}</div>
+    <button class="jump-circle-btn" id="jump-latest-btn" title="回到底部" aria-label="回到底部" style="display:${Er ? "none" : "inline-flex"}">${be.arrowDown}</button>
+  </div>`;
+}
+
+const scrollerSelectors = [".run-strip", ".usage-panel", ".heatmap-body", ".usage-table-wrap", ".update-panel", ".handoff", ".prompt-strip.expanded .prompt-strip-text"];
+const focusAttributes = ["data-select-run", "data-toggle-group", "data-toggle-cmd", "data-open-file", "data-open-url", "data-usage-period", "data-hm-date"];
+
+function Ee(focused = document.activeElement) {
+  const root = document.getElementById("root");
+  if (!root) return;
+
+  let focusSelector;
+  if (focused && root.contains(focused)) {
+    const attribute = focusAttributes.find(name => focused.hasAttribute(name));
+    if (focused.id) focusSelector = `#${CSS.escape(focused.id)}`;
+    else if (attribute) {
+      const base = `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
+      const section = focused.closest(".handoff, .timeline");
+      focusSelector = section ? `.${section.className} ${base}` : base;
+    } else if (focused.matches(".usage-table-wrap")) focusSelector = ".usage-table-wrap";
+  }
+
+  const scroll = scrollerSelectors.map(selector => {
+    const element = root.querySelector(selector);
+    return element ? {selector, top: element.scrollTop, left: element.scrollLeft} : null;
+  }).filter(Boolean);
+  const previousTimeline = document.getElementById("timeline-box");
+  if (previousTimeline) {
+    Rr = previousTimeline.scrollTop;
+    Er = previousTimeline.scrollHeight - previousTimeline.scrollTop - previousTimeline.clientHeight < 36;
+  }
+
+  const panel = Ct === "panel";
+  root.className = panel ? "app is-panel" : "app is-inline";
+  root.innerHTML = `${panel ? renderPanelHeader() : ""}${xe
+    ? `<div class="shell">${renderRunHeader(xe)}${renderPrompt(xe.prompt_preview)}${renderTimeline(xe)}${Oy(xe)}</div>`
+    : '<div class="empty-hint">选择或启动一个 Codex Worker 任务以查看实时过程输出。</div>'}`;
+  ef();
+
+  const timeline = document.getElementById("timeline-box");
+  if (timeline) {
+    if (Er && xe.status === "running") {
+      timeline.scrollTop = timeline.scrollHeight;
+      Rr = timeline.scrollTop;
+    } else timeline.scrollTop = Rr;
+    fl(timeline);
+  }
+  for (const {selector, top, left} of scroll) {
+    const element = root.querySelector(selector);
+    if (element) {
+      element.scrollTop = top;
+      element.scrollLeft = left;
+    }
+  }
+  if (focusSelector) root.querySelector(focusSelector)?.focus({preventScroll: true});
+}
+
+function fl(e){let t=document.getElementById("jump-latest-btn");if(!t)return;let n=e.scrollHeight-e.clientHeight>24,o=e.scrollHeight-e.scrollTop-e.clientHeight<36;t.style.display=n&&!o?"inline-flex":"none"}
+
+function togglePrompt(button) {
+  const timeline = document.getElementById("timeline-box");
+  const follow = timeline && xe?.status === "running"
+    && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 36;
+
+  Cn = !Cn;
+  button.classList.toggle("expanded", Cn);
+  button.setAttribute("aria-expanded", String(Cn));
+  button.querySelector(".prompt-strip-preview").setAttribute("aria-hidden", String(Cn));
+  button.querySelector(".prompt-strip-text").setAttribute("aria-hidden", String(!Cn));
+
+  if (timeline) {
+    const syncTimeline = () => {
+      if (!timeline.isConnected) return;
+      if (follow) timeline.scrollTop = timeline.scrollHeight;
+      fl(timeline);
+    };
+    const observer = new ResizeObserver(syncTimeline);
+    observer.observe(timeline);
+    Promise.allSettled(button.getAnimations({subtree: true}).map(animation => animation.finished)).then(() => {
+      observer.disconnect();
+      syncTimeline();
+    });
+  }
+}
+
+function ef() {
   document.querySelectorAll("[data-hm-date]").forEach(cell => {
     cell.addEventListener("click", () => {
       const date = cell.dataset.hmDate;
-      const scrollTop = cell.closest(".usage-panel").scrollTop;
       selectedHeatmapDate = selectedHeatmapDate === date ? "" : date;
-      Ee();
-      document.querySelector(".usage-panel").scrollTop = scrollTop;
-      document.querySelector(`[data-hm-date="${CSS.escape(date)}"]`)?.focus({preventScroll: true});
+      Ee(cell);
     });
   });
-  let e=document.getElementById("timeline-box");e?.addEventListener("scroll",()=>{Rr=e.scrollTop,Er=e.scrollHeight-e.scrollTop-e.clientHeight<36,fl(e)}),document.getElementById("jump-latest-btn")?.addEventListener("click",()=>{Er=!0;let t=document.getElementById("timeline-box");t&&(t.scrollTop=t.scrollHeight,Rr=t.scrollTop,fl(t))}),document.getElementById("trace-toggle-btn")?.addEventListener("click",()=>{An=!An,Ee()}),document.getElementById("prompt-toggle")?.addEventListener("click",()=>{Cn=!Cn,Ee()}),document.querySelectorAll("[data-toggle-group]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-toggle-group"),o=t.getAttribute("data-current-open")==="1";n&&(Dn.set(n,!o),Ee())})}),document.querySelectorAll("[data-toggle-cmd]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-toggle-cmd");n&&(ut.has(n)?ut.delete(n):ut.add(n),Ee())})}),document.querySelectorAll("[data-open-file]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-open-file");n&&jy(n)})}),document.querySelectorAll("[data-select-run]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-select-run");n&&sf(n)})}),document.getElementById("refresh-runs-btn")?.addEventListener("click",()=>{vl(),usageOpen&&fetchUsageStats(usagePeriod),updateOpen&&fetchUpdateInfo(!0)}),document.getElementById("toggle-usage-btn")?.addEventListener("click",()=>{usageOpen=!usageOpen,Ee(),usageOpen&&fetchUsageStats(usagePeriod)}),document.getElementById("toggle-update-btn")?.addEventListener("click",()=>{updateOpen=!updateOpen,Ee(),updateOpen&&!updateInfo&&fetchUpdateInfo(!1)}),document.getElementById("recheck-update-btn")?.addEventListener("click",()=>{fetchUpdateInfo(!0)}),document.getElementById("apply-update-btn")?.addEventListener("click",()=>{triggerApplyUpdate()}),document.querySelectorAll("[data-open-url]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-open-url");n&&Re.openLink({url:n})})}),document.querySelectorAll("[data-usage-period]").forEach(t=>{t.addEventListener("click",()=>{let n=t.getAttribute("data-usage-period");n&&fetchUsageStats(n)})}),document.getElementById("stop-run-btn")?.addEventListener("click",async()=>{if(lt)try{await Re.callServerTool({name:"cancel_run",arguments:{run_id:lt}}),await pl()}catch{}})}Re.ontoolinput=({arguments:e})=>{let t=e||{};typeof t.prompt=="string"&&(Ct="run",xe={run_id:"pending",status:"running",cwd:String(t.cwd||"."),mode:String(t.mode||"write"),config_mode:String(t.config_mode||"isolated"),model:typeof t.model=="string"?t.model:null,prompt_preview:t.prompt.slice(0,180),elapsed_sec:0},hl=Date.now(),Ee())};Re.ontoolresult=e=>{let t=e?.structuredContent||{};if(t.view==="panel"){Ct="panel",Or=Array.isArray(t.runs)?t.runs:[],dl=tf(Or),Iy(),usageOpen&&fetchUsageStats(usagePeriod),!updateInfo&&!updateChecking&&fetchUpdateInfo(!1);let n=typeof t.selected_run_id=="string"&&t.selected_run_id?t.selected_run_id:Or[0]?.run_id||null;n?sf(n):(xe=null,Ee());return}typeof t.run_id=="string"&&(Ct="run",gl(),of(t),Ee(),af())};Re.ontoolcancelled=()=>{Wo(),gl()};Re.onhostcontextchanged=e=>{e.theme&&cl(e.theme),e.styles?.variables&&ul(e.styles.variables)};async function Ny(){await Re.connect();let e=Re.getHostContext();e?.theme&&cl(e.theme),e?.styles?.variables&&ul(e.styles.variables)}Ny();
+
+  const timeline = document.getElementById("timeline-box");
+  timeline?.addEventListener("scroll", () => {
+    Rr = timeline.scrollTop;
+    Er = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 36;
+    fl(timeline);
+  });
+  document.getElementById("jump-latest-btn")?.addEventListener("click", () => {
+    Er = true;
+    if (timeline) {
+      timeline.scrollTop = timeline.scrollHeight;
+      Rr = timeline.scrollTop;
+      fl(timeline);
+    }
+  });
+  document.getElementById("trace-toggle-btn")?.addEventListener("click", () => {
+    An = !An;
+    Ee();
+  });
+  document.getElementById("prompt-toggle")?.addEventListener("click", event => togglePrompt(event.currentTarget));
+  document.querySelectorAll("[data-toggle-group]").forEach(button => {
+    button.addEventListener("click", () => {
+      const group = button.getAttribute("data-toggle-group");
+      if (group) {
+        Dn.set(group, button.getAttribute("data-current-open") !== "1");
+        Ee();
+      }
+    });
+  });
+  document.querySelectorAll("[data-toggle-cmd]").forEach(button => {
+    button.addEventListener("click", () => {
+      const command = button.getAttribute("data-toggle-cmd");
+      if (command) {
+        if (ut.has(command)) ut.delete(command);
+        else ut.add(command);
+        Ee();
+      }
+    });
+  });
+  document.querySelectorAll("[data-open-file]").forEach(button => {
+    button.addEventListener("click", () => {
+      const path = button.getAttribute("data-open-file");
+      if (path) jy(path);
+    });
+  });
+  document.querySelectorAll("[data-select-run]").forEach(button => {
+    button.addEventListener("click", () => {
+      const runId = button.getAttribute("data-select-run");
+      if (runId) sf(runId);
+    });
+  });
+  document.getElementById("refresh-runs-btn")?.addEventListener("click", () => {
+    vl();
+    if (usageOpen) fetchUsageStats(usagePeriod);
+    if (updateOpen) fetchUpdateInfo(true);
+  });
+  document.getElementById("toggle-usage-btn")?.addEventListener("click", () => {
+    usageOpen = !usageOpen;
+    updateOpen = false;
+    Ee();
+    if (usageOpen) fetchUsageStats(usagePeriod);
+  });
+  document.getElementById("toggle-update-btn")?.addEventListener("click", () => {
+    updateOpen = !updateOpen;
+    usageOpen = false;
+    Ee();
+    if (updateOpen && !updateInfo) fetchUpdateInfo(false);
+  });
+  document.getElementById("recheck-update-btn")?.addEventListener("click", () => fetchUpdateInfo(true));
+  document.getElementById("apply-update-btn")?.addEventListener("click", () => triggerApplyUpdate());
+  document.querySelectorAll("[data-open-url]").forEach(button => {
+    button.addEventListener("click", () => {
+      const url = button.getAttribute("data-open-url");
+      if (url) Re.openLink({url});
+    });
+  });
+  document.querySelectorAll("[data-usage-period]").forEach(button => {
+    button.addEventListener("click", () => {
+      const period = button.getAttribute("data-usage-period");
+      if (period) fetchUsageStats(period);
+    });
+  });
+  document.getElementById("stop-run-btn")?.addEventListener("click", async () => {
+    if (lt) {
+      try {
+        await Re.callServerTool({name: "cancel_run", arguments: {run_id: lt}});
+        await pl();
+      } catch {}
+    }
+  });
+}
+
+Re.ontoolinput=({arguments:e})=>{let t=e||{};typeof t.prompt=="string"&&(Ct="run",xe={run_id:"pending",status:"running",cwd:String(t.cwd||"."),mode:String(t.mode||"write"),config_mode:String(t.config_mode||"isolated"),model:typeof t.model=="string"?t.model:null,prompt_preview:t.prompt.slice(0,180),elapsed_sec:0},hl=Date.now(),Ee())};Re.ontoolresult=e=>{let t=e?.structuredContent||{};if(t.view==="panel"){Ct="panel",Or=Array.isArray(t.runs)?t.runs:[],dl=tf(Or),Iy(),usageOpen&&fetchUsageStats(usagePeriod),!updateInfo&&!updateChecking&&fetchUpdateInfo(!1);let n=typeof t.selected_run_id=="string"&&t.selected_run_id?t.selected_run_id:Or[0]?.run_id||null;n?sf(n):(xe=null,Ee());return}typeof t.run_id=="string"&&(Ct="run",gl(),of(t),Ee(),af())};Re.ontoolcancelled=()=>{Wo(),gl()};Re.onhostcontextchanged=e=>{e.theme&&cl(e.theme),e.styles?.variables&&ul(e.styles.variables)};async function Ny(){await Re.connect();let e=Re.getHostContext();e?.theme&&cl(e.theme),e?.styles?.variables&&ul(e.styles.variables)}Ny();
 
 </script>
 </body>
