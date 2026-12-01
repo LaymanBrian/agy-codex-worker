@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -204,6 +205,124 @@ def create_isolated_worktree(cwd: Path, name: str | None, run_id: str) -> dict[s
     }
 
 
+def cleanup_isolated_worktree(worktree_info: dict[str, str] | None) -> None:
+    """Best-effort removal of an isolated Git worktree and branch after setup failure."""
+    if not worktree_info:
+        return
+    base_repo_raw = worktree_info.get("base_repo")
+    wt_path_raw = worktree_info.get("path")
+    branch = worktree_info.get("branch")
+    if not base_repo_raw or not wt_path_raw:
+        return
+    base_repo = Path(base_repo_raw)
+    try:
+        run_git(base_repo, ["worktree", "remove", "--force", wt_path_raw], timeout=15)
+    except Exception:
+        pass
+    if branch:
+        try:
+            run_git(base_repo, ["branch", "-D", branch], timeout=10)
+        except Exception:
+            pass
+
+
+def atomic_write_json(target: Path, payload: Any, *, indent: int | None = None) -> None:
+    """Atomically write JSON via a collision-free temporary file in the same directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+    tmp_path = target.parent / tmp_name
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8"
+        )
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a spawned subprocess and its POSIX process group when available."""
+    if os.name != "nt" and proc.pid > 0:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+
+def kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Force-kill a spawned subprocess and its POSIX process group when available."""
+    if os.name != "nt" and proc.pid > 0:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def terminate_pid(pid: int, *, force: bool = False) -> None:
+    """Signal an external process (preferring its POSIX process group if applicable)."""
+    if pid <= 0:
+        return
+    if os.name != "nt":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def normalize_workspace_path(raw_path: str, cwd: Path | str | None) -> str:
+    """Normalize a changed path to workspace-relative POSIX form when inside `cwd`."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    if cwd is None:
+        return cleaned
+    try:
+        p = Path(cleaned)
+        if p.is_absolute():
+            rel = p.resolve().relative_to(Path(cwd).resolve())
+            return rel.as_posix()
+    except Exception:
+        pass
+    return cleaned
+
+
+def merge_unique_paths(existing: list[str], new_paths: list[str]) -> list[str]:
+    """Append non-empty paths into `existing` while preserving order and deduplicating."""
+    seen = set(existing)
+    for raw in new_paths:
+        if isinstance(raw, str):
+            val = raw.strip()
+            if val and val not in seen:
+                existing.append(val)
+                seen.add(val)
+    return existing
+
+
 def read_prompt(prompt: str | None, prompt_file: str | None) -> str:
     """Read task instructions from `--prompt-file`, `--prompt`, or piped stdin."""
     if prompt_file:
@@ -237,14 +356,43 @@ def to_toml_key(key: str) -> str:
 
 
 def to_toml_literal(value: Any) -> str:
-    """Serialize a Python scalar into a valid TOML literal string."""
+    """Serialize a Python scalar or homogeneous scalar list into a valid TOML literal string."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
-    raise TypeError(f"Unsupported TOML scalar type: {type(value).__name__}")
+    if isinstance(value, list):
+        return "[" + ", ".join(to_toml_literal(item) for item in value) + "]"
+    raise TypeError(f"Unsupported TOML literal type: {type(value).__name__}")
+
+
+def _is_toml_scalar_or_list(value: Any) -> bool:
+    if isinstance(value, (str, bool, int, float)):
+        return True
+    if isinstance(value, list):
+        return all(isinstance(item, (str, bool, int, float)) for item in value)
+    return False
+
+
+def _flatten_toml_table(
+    prefix: str,
+    table: dict[str, Any],
+    overrides: dict[str, Any],
+    recorded_keys: list[str],
+    rel_prefix: str = "",
+) -> None:
+    """Recursively flatten nested TOML tables into dotted overrides."""
+    for key, val in table.items():
+        dotted = f"{prefix}.{to_toml_key(key)}"
+        rel_key = f"{rel_prefix}.{key}" if rel_prefix else key
+        if isinstance(val, dict):
+            _flatten_toml_table(dotted, val, overrides, recorded_keys, rel_key)
+        elif _is_toml_scalar_or_list(val):
+            overrides[dotted] = val
+            if rel_key not in recorded_keys:
+                recorded_keys.append(rel_key)
 
 
 def collect_isolated_overrides(
@@ -302,26 +450,19 @@ def collect_isolated_overrides(
     if cli_effort:
         overrides["model_reasoning_effort"] = cli_effort
 
-    # 4. Active model provider table (only scalar settings)
+    # 4. Active model provider table (including nested tables and scalar lists)
     active_provider = overrides.get("model_provider")
     provider_keys: list[str] = []
     if isinstance(active_provider, str) and active_provider:
         base_providers = base_cfg.get("model_providers", {})
         worker_providers = worker_cfg.get("model_providers", {})
-        merged_provider: dict[str, Any] = {}
+        p_prefix = f"model_providers.{to_toml_key(active_provider)}"
         if isinstance(base_providers, dict) and isinstance(base_providers.get(active_provider), dict):
-            merged_provider.update(base_providers[active_provider])
+            _flatten_toml_table(p_prefix, base_providers[active_provider], overrides, provider_keys)
         if isinstance(worker_providers, dict) and isinstance(
             worker_providers.get(active_provider), dict
         ):
-            merged_provider.update(worker_providers[active_provider])
-
-        p_prefix = f"model_providers.{to_toml_key(active_provider)}"
-        for p_key, p_val in merged_provider.items():
-            if isinstance(p_val, (str, bool, int, float)):
-                dotted = f"{p_prefix}.{to_toml_key(p_key)}"
-                overrides[dotted] = p_val
-                provider_keys.append(p_key)
+            _flatten_toml_table(p_prefix, worker_providers[active_provider], overrides, provider_keys)
 
     # 5. Shell environment policy (inherit + proxy/env `set` scalars)
     env_policy_keys: list[str] = []
@@ -424,6 +565,7 @@ class PanelStateSyncer:
     def __init__(self, runs_dir: Path, meta: dict[str, Any]) -> None:
         self.run_id = str(meta["run_id"])
         self.state_path = runs_dir / self.run_id / "state.json"
+        self.cancel_marker = self.state_path.parent / ".cancelled"
         self.started_at = float(meta.get("started_at") or time.time())
         self.events: list[dict[str, Any]] = []
         self.seq = 0
@@ -447,6 +589,7 @@ class PanelStateSyncer:
             "session_id": None,
             "tokens_used": None,
             "usage": None,
+            "changed_files": [],
             "worktree": meta.get("worktree"),
             "result": None,
             "error": None,
@@ -456,7 +599,8 @@ class PanelStateSyncer:
 
     def write(self) -> None:
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.state.get("status") == "running" and self.cancel_marker.is_file():
+                return
             if self.state["duration_sec"] is None:
                 self.state["elapsed_sec"] = round(max(0.0, time.time() - self.started_at), 2)
             payload = {
@@ -464,9 +608,7 @@ class PanelStateSyncer:
                 "events": self.events,
                 "seq": self.seq,
             }
-            tmp_path = self.state_path.with_suffix(".json.tmp")
-            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self.state_path)
+            atomic_write_json(self.state_path, payload, indent=None)
         except OSError:
             pass
 
@@ -478,6 +620,8 @@ class PanelStateSyncer:
 
     def was_cancelled_externally(self) -> bool:
         try:
+            if self.cancel_marker.is_file():
+                return True
             if not self.state_path.is_file():
                 return False
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -559,7 +703,11 @@ def append_codex_flags(
 
     cmd.extend(["-s", sandbox])
     if allow_search and args.search:
-        cmd.append("--search")
+        try:
+            exec_idx = cmd.index("exec")
+            cmd.insert(exec_idx, "--search")
+        except ValueError:
+            cmd.append("--search")
     cmd.extend(["-C", str(cwd)])
     if allow_extra_dirs:
         for extra_dir in args.add_dir or []:
@@ -585,6 +733,7 @@ def run_codex(
     quiet: bool,
     fallback_model: str | None = None,
     panel_meta: dict[str, Any] | None = None,
+    cwd: Path | None = None,
 ) -> dict[str, object]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
     env = build_exec_env()
@@ -593,9 +742,11 @@ def run_codex(
     log_lines: list[str] = []
 
     syncer = PanelStateSyncer(get_shared_runs_dir(), panel_meta) if panel_meta is not None else None
+    effective_cwd = cwd or (Path(str(panel_meta["cwd"])) if panel_meta and panel_meta.get("cwd") else None)
 
     session_id: str | None = None
     last_agent_message = ""
+    changed_files: list[str] = []
     usage_totals = {
         "input_tokens": 0,
         "cached_input_tokens": 0,
@@ -613,6 +764,7 @@ def run_codex(
         errors="replace",
         bufsize=1,
         env=env,
+        start_new_session=(os.name != "nt"),
     )
     if syncer is not None:
         syncer.state["pid"] = proc.pid
@@ -622,10 +774,7 @@ def run_codex(
         nonlocal timed_out
         timed_out = True
         emit_progress(quiet, f"timeout after {timeout}s; terminating process")
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        terminate_process_group(proc)
 
     timer: threading.Timer | None = None
     if timeout and timeout > 0:
@@ -684,16 +833,24 @@ def run_codex(
                         elif itype == "file_change":
                             if etype == "item.completed":
                                 emit_progress(quiet, itype)
+                            changes = item.get("changes") or []
+                            norm_changes = [
+                                {
+                                    "path": str(c.get("path") or ""),
+                                    "kind": str(c.get("kind") or "modify"),
+                                }
+                                for c in changes
+                                if isinstance(c, dict)
+                            ]
+                            merge_unique_paths(
+                                changed_files,
+                                [
+                                    normalize_workspace_path(nc["path"], effective_cwd)
+                                    for nc in norm_changes
+                                ],
+                            )
                             if syncer is not None:
-                                changes = item.get("changes") or []
-                                norm_changes = [
-                                    {
-                                        "path": str(c.get("path") or ""),
-                                        "kind": str(c.get("kind") or "modify"),
-                                    }
-                                    for c in changes
-                                    if isinstance(c, dict)
-                                ]
+                                syncer.state["changed_files"] = list(changed_files)
                                 syncer.append_event(
                                     {
                                         "kind": "file_change",
@@ -774,7 +931,7 @@ def run_codex(
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_process_group(proc)
                 proc.wait()
         else:
             proc.wait()
@@ -800,6 +957,16 @@ def run_codex(
             parsed_result = json.loads(raw_output)
         except json.JSONDecodeError:
             parsed_result = raw_output
+
+    if isinstance(parsed_result, dict) and isinstance(parsed_result.get("changed_files"), list):
+        merge_unique_paths(
+            changed_files,
+            [
+                normalize_workspace_path(str(p), effective_cwd)
+                for p in parsed_result["changed_files"]
+                if isinstance(p, str)
+            ],
+        )
 
     fallback = parse_telemetry(combined_log)
     resolved_session = session_id or fallback["session_id"]
@@ -830,6 +997,7 @@ def run_codex(
                 "session_id": resolved_session,
                 "tokens_used": resolved_tokens,
                 "usage": dict(usage_totals) if saw_usage else None,
+                "changed_files": list(changed_files),
                 "result": parsed_result,
                 "error": (
                     "Cancelled by user."
@@ -852,6 +1020,7 @@ def run_codex(
         "model": resolved_model,
         "session_id": resolved_session,
         "tokens_used": resolved_tokens,
+        "changed_files": list(changed_files),
         "result": parsed_result,
         "output_file": str(output_file),
         "log_file": str(log_file),
@@ -1125,108 +1294,112 @@ def main() -> int:
     prompt_text = ""
     isolated_meta: dict[str, Any] = {}
 
-    if args.subcommand == "exec":
-        prompt_text = read_prompt(args.prompt, args.prompt_file)
-        isolated_meta = append_codex_flags(
-            cmd,
-            args,
-            cwd,
-            output_file,
-            config_mode=effective_config_mode,
-            codex_home=codex_home,
-            sandbox=sandbox,
-            allow_ephemeral=True,
-            allow_schema=True,
-            allow_extra_dirs=True,
-            allow_search=True,
-            allow_json=True,
-            check_git=True,
-        )
-        cmd.append(prompt_text)
-        has_prompt = True
-    elif args.subcommand == "resume":
-        prompt_text = read_prompt(args.prompt, args.prompt_file)
-        isolated_meta = append_codex_flags(
-            cmd,
-            args,
-            cwd,
-            output_file,
-            config_mode=effective_config_mode,
-            codex_home=codex_home,
-            sandbox=sandbox,
-            allow_ephemeral=False,
-            allow_schema=True,
-            allow_extra_dirs=False,
-            allow_search=False,
-            allow_json=True,
-            check_git=True,
-        )
-        cmd.append("resume")
-        if args.last:
-            cmd.append("--last")
-        elif args.session_id:
-            cmd.append(args.session_id)
-        else:
-            raise ValueError("Provide a session_id or pass --last.")
-        cmd.append(prompt_text)
-        has_prompt = True
-    elif args.subcommand == "review":
-        isolated_meta = append_codex_flags(
-            cmd,
-            args,
-            cwd,
-            output_file,
-            config_mode=effective_config_mode,
-            codex_home=codex_home,
-            sandbox="read-only",
-            allow_ephemeral=True,
-            allow_schema=False,
-            allow_extra_dirs=False,
-            allow_search=False,
-            allow_json=False,
-            check_git=False,
-        )
-        cmd.append("review")
-        if args.uncommitted:
-            cmd.append("--uncommitted")
-        if args.base:
-            cmd.extend(["--base", args.base])
-        if args.commit:
-            cmd.extend(["--commit", args.commit])
-        if args.prompt or args.prompt_file:
+    try:
+        if args.subcommand == "exec":
             prompt_text = read_prompt(args.prompt, args.prompt_file)
+            isolated_meta = append_codex_flags(
+                cmd,
+                args,
+                cwd,
+                output_file,
+                config_mode=effective_config_mode,
+                codex_home=codex_home,
+                sandbox=sandbox,
+                allow_ephemeral=True,
+                allow_schema=True,
+                allow_extra_dirs=True,
+                allow_search=True,
+                allow_json=True,
+                check_git=True,
+            )
             cmd.append(prompt_text)
             has_prompt = True
-    else:
-        raise ValueError(f"Unsupported subcommand: {args.subcommand}")
+        elif args.subcommand == "resume":
+            prompt_text = read_prompt(args.prompt, args.prompt_file)
+            isolated_meta = append_codex_flags(
+                cmd,
+                args,
+                cwd,
+                output_file,
+                config_mode=effective_config_mode,
+                codex_home=codex_home,
+                sandbox=sandbox,
+                allow_ephemeral=False,
+                allow_schema=True,
+                allow_extra_dirs=False,
+                allow_search=False,
+                allow_json=True,
+                check_git=True,
+            )
+            cmd.append("resume")
+            if args.last:
+                cmd.append("--last")
+            elif args.session_id:
+                cmd.append(args.session_id)
+            else:
+                raise ValueError("Provide a session_id or pass --last.")
+            cmd.append(prompt_text)
+            has_prompt = True
+        elif args.subcommand == "review":
+            isolated_meta = append_codex_flags(
+                cmd,
+                args,
+                cwd,
+                output_file,
+                config_mode=effective_config_mode,
+                codex_home=codex_home,
+                sandbox="read-only",
+                allow_ephemeral=True,
+                allow_schema=False,
+                allow_extra_dirs=False,
+                allow_search=False,
+                allow_json=False,
+                check_git=False,
+            )
+            cmd.append("review")
+            if args.uncommitted:
+                cmd.append("--uncommitted")
+            if args.base:
+                cmd.extend(["--base", args.base])
+            if args.commit:
+                cmd.extend(["--commit", args.commit])
+            if args.prompt or args.prompt_file:
+                prompt_text = read_prompt(args.prompt, args.prompt_file)
+                cmd.append(prompt_text)
+                has_prompt = True
+        else:
+            raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 
-    fallback_model = (
-        args.model
-        or (isolated_meta.get("model") if isinstance(isolated_meta.get("model"), str) else None)
-    )
-    fallback_effort = (
-        args.effort
-        or (
-            isolated_meta.get("model_reasoning_effort")
-            if isinstance(isolated_meta.get("model_reasoning_effort"), str)
-            else None
+        fallback_model = (
+            args.model
+            or (isolated_meta.get("model") if isinstance(isolated_meta.get("model"), str) else None)
         )
-    )
-    panel_meta: dict[str, Any] | None = None
-    if args.subcommand in ("exec", "resume") and not args.no_panel_sync:
-        panel_meta = {
-            "run_id": run_id,
-            "cwd": str(cwd),
-            "mode": args.mode,
-            "config_mode": effective_config_mode,
-            "model": fallback_model,
-            "effort": fallback_effort,
-            "prompt": prompt_text,
-            "worktree": worktree_info,
-            "started_at": time.time(),
-            "log_file": str(log_file),
-            "output_file": str(output_file),
-        }
+        fallback_effort = (
+            args.effort
+            or (
+                isolated_meta.get("model_reasoning_effort")
+                if isinstance(isolated_meta.get("model_reasoning_effort"), str)
+                else None
+            )
+        )
+        panel_meta: dict[str, Any] | None = None
+        if args.subcommand in ("exec", "resume") and not args.no_panel_sync:
+            panel_meta = {
+                "run_id": run_id,
+                "cwd": str(cwd),
+                "mode": args.mode,
+                "config_mode": effective_config_mode,
+                "model": fallback_model,
+                "effort": fallback_effort,
+                "prompt": prompt_text,
+                "worktree": worktree_info,
+                "started_at": time.time(),
+                "log_file": str(log_file),
+                "output_file": str(output_file),
+            }
+    except Exception:
+        cleanup_isolated_worktree(worktree_info)
+        raise
 
     summary = run_codex(
         cmd,
@@ -1236,6 +1409,7 @@ def main() -> int:
         quiet=args.quiet,
         fallback_model=fallback_model,
         panel_meta=panel_meta,
+        cwd=cwd,
     )
     summary["config_mode"] = effective_config_mode
     if worktree_info is not None:

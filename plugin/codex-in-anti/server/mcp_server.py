@@ -14,12 +14,14 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from typing import Any
 SERVER_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SERVER_DIR.parent
 APP_URI = "ui://codex-in-anti/app.html"
+MAX_PERSISTED_RUNS = 100
 
 
 def load_codex_run_module() -> Any:
@@ -139,6 +142,7 @@ class RunState:
         }
     )
     saw_usage: bool = False
+    changed_files: list[str] = field(default_factory=list)
     result: Any = None
     error: str | None = None
     log_file: str = ""
@@ -175,12 +179,23 @@ class RunState:
             "session_id": self.session_id,
             "tokens_used": self.tokens_used,
             "usage": self.usage if self.saw_usage else None,
+            "changed_files": list(self.changed_files),
             "worktree": self.worktree,
             "result": self.result,
             "error": self.error,
             "log_file": self.log_file,
             "output_file": self.output_file,
         }
+
+
+def _record_changed_files(state: RunState, paths: list[str]) -> None:
+    """Normalize and append unique non-empty changed file paths onto `state.changed_files`."""
+    normalized = [
+        codex_run.normalize_workspace_path(str(p), state.cwd)
+        for p in paths
+        if isinstance(p, str)
+    ]
+    codex_run.merge_unique_paths(state.changed_files, normalized)
 
 
 class RunManager:
@@ -192,6 +207,7 @@ class RunManager:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunState] = {}
         self._lock = threading.Lock()
+        self._prune_old_runs()
 
     def _state_path(self, run_id: str) -> Path:
         return self.runs_dir / run_id / "state.json"
@@ -201,10 +217,35 @@ class RunManager:
         payload["events"] = state.events
         payload["seq"] = state.seq
         target = self._state_path(state.run_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, target)
+        codex_run.atomic_write_json(target, payload, indent=None)
+
+    def _prune_old_runs(self, keep: int = MAX_PERSISTED_RUNS) -> None:
+        """Best-effort cleanup of oldest completed run directories beyond `keep`."""
+        try:
+            if not self.runs_dir.is_dir():
+                return
+            dirs = sorted(
+                (p for p in self.runs_dir.iterdir() if p.is_dir()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            if len(dirs) <= keep:
+                return
+            with self._lock:
+                active_ids = set(self._runs.keys())
+            for child in dirs[keep:]:
+                if child.name in active_ids:
+                    continue
+                persisted = self._load_persisted_state(child.name)
+                if (
+                    persisted is not None
+                    and persisted.get("status") == "running"
+                    and _is_pid_alive(persisted.get("pid"))
+                ):
+                    continue
+                shutil.rmtree(child, ignore_errors=True)
+        except Exception:
+            pass
 
     def _load_persisted_state(self, run_id: str) -> dict[str, Any] | None:
         path = self._state_path(run_id)
@@ -271,78 +312,86 @@ class RunManager:
             worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id)
             cwd = Path(worktree_info["path"])
 
-        ns = argparse.Namespace(
-            model=model_str,
-            effort=effort_str,
-            search=False,
-            add_dir=[],
-            persist=persist,
-            raw=False,
-        )
-        cmd = [codex_bin, "exec"]
-        sandbox = "read-only" if mode == "read-only" else "workspace-write"
-        isolated_meta = codex_run.append_codex_flags(
-            cmd,
-            ns,
-            cwd,
-            output_file,
-            config_mode=effective_config_mode,
-            codex_home=codex_home,
-            sandbox=sandbox,
-            allow_ephemeral=(resume_sid_str is None),
-            allow_schema=True,
-            allow_extra_dirs=True,
-            allow_search=False,
-            allow_json=True,
-            check_git=True,
-        )
-        if resume_sid_str:
-            cmd.extend(["resume", resume_sid_str, prompt])
-        else:
-            cmd.append(prompt)
-
-        resolved_model = (
-            model_str
-            or (
-                isolated_meta.get("model")
-                if isinstance(isolated_meta.get("model"), str)
-                else None
+        try:
+            ns = argparse.Namespace(
+                model=model_str,
+                effort=effort_str,
+                search=False,
+                add_dir=[],
+                persist=persist,
+                raw=False,
             )
-        )
-        resolved_effort = (
-            effort_str
-            or (
-                isolated_meta.get("model_reasoning_effort")
-                if isinstance(isolated_meta.get("model_reasoning_effort"), str)
-                else None
+            cmd = [codex_bin, "exec"]
+            sandbox = "read-only" if mode == "read-only" else "workspace-write"
+            isolated_meta = codex_run.append_codex_flags(
+                cmd,
+                ns,
+                cwd,
+                output_file,
+                config_mode=effective_config_mode,
+                codex_home=codex_home,
+                sandbox=sandbox,
+                allow_ephemeral=(resume_sid_str is None),
+                allow_schema=True,
+                allow_extra_dirs=True,
+                allow_search=False,
+                allow_json=True,
+                check_git=True,
             )
-        )
+            if resume_sid_str:
+                cmd.extend(["resume", resume_sid_str, prompt])
+            else:
+                cmd.append(prompt)
 
-        state = RunState(
-            run_id=run_id,
-            cwd=str(cwd),
-            mode=mode,
-            config_mode=effective_config_mode,
-            model=resolved_model,
-            effort=resolved_effort,
-            prompt=prompt,
-            persist=persist,
-            resume_session_id=resume_sid_str,
-            worktree=worktree_info,
-            log_file=str(log_file),
-            output_file=str(output_file),
-        )
-        with self._lock:
-            self._runs[run_id] = state
-        with state.lock:
-            self._persist_state(state)
+            resolved_model = (
+                model_str
+                or (
+                    isolated_meta.get("model")
+                    if isinstance(isolated_meta.get("model"), str)
+                    else None
+                )
+            )
+            resolved_effort = (
+                effort_str
+                or (
+                    isolated_meta.get("model_reasoning_effort")
+                    if isinstance(isolated_meta.get("model_reasoning_effort"), str)
+                    else None
+                )
+            )
 
-        thread = threading.Thread(
-            target=self._execute_worker,
-            args=(state, cmd, log_file, output_file, timeout),
-            daemon=True,
-        )
-        thread.start()
+            state = RunState(
+                run_id=run_id,
+                cwd=str(cwd),
+                mode=mode,
+                config_mode=effective_config_mode,
+                model=resolved_model,
+                effort=resolved_effort,
+                prompt=prompt,
+                persist=persist,
+                resume_session_id=resume_sid_str,
+                worktree=worktree_info,
+                log_file=str(log_file),
+                output_file=str(output_file),
+            )
+            with self._lock:
+                self._runs[run_id] = state
+            with state.lock:
+                self._persist_state(state)
+
+            thread = threading.Thread(
+                target=self._execute_worker,
+                args=(state, cmd, log_file, output_file, timeout),
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            with self._lock:
+                self._runs.pop(run_id, None)
+            codex_run.cleanup_isolated_worktree(worktree_info)
+            raise
+
+        self._prune_old_runs()
         return state
 
     def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
@@ -363,6 +412,15 @@ class RunManager:
         timed_out = False
         log_lines: list[str] = []
 
+        with state.lock:
+            if state.status == "cancelled":
+                state.finished_at = time.time()
+                state.duration_sec = round(state.finished_at - state.started_at, 2)
+                state.exit_code = -15
+                self._persist_state(state)
+                state.done_event.set()
+                return
+
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -374,6 +432,7 @@ class RunManager:
                 errors="replace",
                 bufsize=1,
                 env=env,
+                start_new_session=(os.name != "nt"),
             )
         except Exception as exc:
             with state.lock:
@@ -389,14 +448,23 @@ class RunManager:
 
         with state.lock:
             state.process = proc
+            already_cancelled = state.status == "cancelled"
+
+        if already_cancelled:
+            codex_run.terminate_process_group(proc)
+
+            def _force_kill_startup() -> None:
+                if proc.poll() is None:
+                    codex_run.kill_process_group(proc)
+
+            startup_kill_timer = threading.Timer(3.0, _force_kill_startup)
+            startup_kill_timer.daemon = True
+            startup_kill_timer.start()
 
         def on_timeout() -> None:
             nonlocal timed_out
             timed_out = True
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            codex_run.terminate_process_group(proc)
 
         timer: threading.Timer | None = None
         if timeout > 0:
@@ -430,7 +498,7 @@ class RunManager:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    codex_run.kill_process_group(proc)
                     proc.wait()
             else:
                 proc.wait()
@@ -442,12 +510,14 @@ class RunManager:
             if timer is not None:
                 timer.cancel()
 
-        log_file.write_text("".join(log_lines), encoding="utf-8")
+        combined_log = "".join(log_lines)
+        log_file.write_text(combined_log, encoding="utf-8")
 
         raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
         if not raw_output and state.last_agent_message:
             raw_output = state.last_agent_message.strip()
         parsed_result = safe_parse_handoff(raw_output) if raw_output else None
+        fallback = codex_run.parse_telemetry(combined_log)
 
         with state.lock:
             state.process = None
@@ -455,10 +525,21 @@ class RunManager:
             state.duration_sec = round(state.finished_at - state.started_at, 2)
             state.exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
             state.result = parsed_result
+            if isinstance(parsed_result, dict) and isinstance(parsed_result.get("changed_files"), list):
+                _record_changed_files(
+                    state,
+                    [p for p in parsed_result["changed_files"] if isinstance(p, str)],
+                )
+            if state.model is None and isinstance(fallback.get("model"), str):
+                state.model = fallback["model"]
+            if state.session_id is None and isinstance(fallback.get("session_id"), str):
+                state.session_id = fallback["session_id"]
             if state.saw_usage:
                 state.tokens_used = (
                     state.usage["input_tokens"] + state.usage["output_tokens"]
                 )
+            elif state.tokens_used is None and isinstance(fallback.get("tokens_used"), int):
+                state.tokens_used = fallback["tokens_used"]
             if state.status != "cancelled":
                 if timed_out:
                     state.status = "error"
@@ -509,6 +590,7 @@ class RunManager:
                         for c in changes
                         if isinstance(c, dict)
                     ]
+                    _record_changed_files(state, [nc["path"] for nc in norm_changes])
                     self._append_event(
                         state,
                         {
@@ -518,7 +600,7 @@ class RunManager:
                             "changes": norm_changes,
                         },
                     )
-                elif itype == "agent_message":
+                elif itype == "agent_message" and etype == "item.completed":
                     text = str(item.get("text") or "")
                     state.last_agent_message = text
                     if text.strip() and not is_structured_handoff_text(text):
@@ -588,11 +670,23 @@ class RunManager:
             state = self._runs.get(run_id)
         if state is None:
             persisted = self._load_persisted_state(run_id)
-            if persisted is not None:
-                persisted.pop("events", None)
-                persisted.pop("seq", None)
-                return self._normalize_persisted_state(persisted)
-            raise ValueError(f"Unknown run_id: {run_id}")
+            if persisted is None:
+                raise ValueError(f"Unknown run_id: {run_id}")
+            persisted = self._normalize_persisted_state(persisted)
+            deadline = time.monotonic() + timeout if timeout > 0 else None
+            while persisted.get("status") == "running":
+                if deadline is not None and time.monotonic() >= deadline:
+                    persisted["wait_timed_out"] = True
+                    break
+                time.sleep(0.5)
+                reloaded = self._load_persisted_state(run_id)
+                if reloaded is None:
+                    break
+                persisted = self._normalize_persisted_state(reloaded)
+            persisted.pop("events", None)
+            persisted.pop("seq", None)
+            persisted.setdefault("changed_files", [])
+            return persisted
 
         finished = state.done_event.wait(timeout=timeout if timeout > 0 else None)
         with state.lock:
@@ -655,12 +749,22 @@ class RunManager:
             if persisted is None:
                 raise ValueError(f"Unknown run_id: {run_id}")
             if persisted.get("status") == "running":
+                cancel_marker = self.runs_dir / run_id / ".cancelled"
+                cancel_marker.parent.mkdir(parents=True, exist_ok=True)
+                cancel_marker.touch(exist_ok=True)
+
                 pid = persisted.get("pid")
                 if isinstance(pid, int) and _is_pid_alive(pid):
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except OSError:
-                        pass
+                    codex_run.terminate_pid(pid, force=False)
+
+                    def _force_kill_ext(target_pid: int = pid) -> None:
+                        if _is_pid_alive(target_pid):
+                            codex_run.terminate_pid(target_pid, force=True)
+
+                    kill_timer = threading.Timer(3.0, _force_kill_ext)
+                    kill_timer.daemon = True
+                    kill_timer.start()
+
                 persisted["status"] = "cancelled"
                 persisted["ok"] = False
                 persisted["error"] = "Cancelled by user."
@@ -670,29 +774,33 @@ class RunManager:
                     events.append({"kind": "error", "message": "Cancelled by user.", "seq": next_seq})
                     persisted["seq"] = next_seq
                 target = self._state_path(run_id)
-                tmp_path = target.with_suffix(".json.tmp")
-                tmp_path.write_text(
-                    json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
-                os.replace(tmp_path, target)
+                codex_run.atomic_write_json(target, persisted, indent=None)
             persisted.pop("events", None)
             persisted.pop("seq", None)
+            persisted.setdefault("changed_files", [])
             return persisted
 
         with state.lock:
-            proc = state.process
-            if state.status != "running" or proc is None:
+            if state.status != "running":
                 return state.to_summary_dict()
+            proc = state.process
             state.status = "cancelled"
             state.error = "Cancelled by user."
             self._append_event(state, {"kind": "error", "message": "Cancelled by user."})
             self._persist_state(state)
+            summary = state.to_summary_dict()
 
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        return state.to_summary_dict()
+        if proc is not None:
+            codex_run.terminate_process_group(proc)
+
+            def _force_kill_inmem() -> None:
+                if proc.poll() is None:
+                    codex_run.kill_process_group(proc)
+
+            kill_timer = threading.Timer(3.0, _force_kill_inmem)
+            kill_timer.daemon = True
+            kill_timer.start()
+        return summary
 
 
 TOOLS_DEF: list[dict[str, Any]] = [
@@ -1018,24 +1126,41 @@ def main() -> int:
     server = McpServer(manager)
 
     write_lock = threading.Lock()
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            err = McpServer._error(None, -32700, f"Parse error: {exc}")
-            with write_lock:
-                sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-            continue
 
-        resp = server.handle_request(req)
-        if resp is not None:
-            with write_lock:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+    def _write_resp(resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        with write_lock:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def _handle_and_reply(req: dict[str, Any]) -> None:
+        try:
+            resp = server.handle_request(req)
+        except Exception as exc:
+            req_id = req.get("id") if isinstance(req, dict) else None
+            resp = McpServer._error(req_id, -32603, str(exc)) if req_id is not None else None
+        _write_resp(resp)
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _write_resp(McpServer._error(None, -32700, f"Parse error: {exc}"))
+                continue
+
+            if not isinstance(req, dict):
+                _write_resp(McpServer._error(None, -32600, "Invalid Request"))
+                continue
+
+            if req.get("method") == "initialize":
+                _handle_and_reply(req)
+            else:
+                pool.submit(_handle_and_reply, req)
 
     return 0
 
