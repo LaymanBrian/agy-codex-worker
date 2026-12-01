@@ -26,8 +26,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,10 @@ DEFAULT_SCHEMA = (
 DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "codex-worker-runs"
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "codex-worktrees"
 USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
+DEFAULT_UPDATE_REPO = "LaymanBrian/agy-codex-worker"
+DEFAULT_UPDATE_BRANCH = "main"
+UPDATE_CACHE_FILENAME = "update_check.json"
+UPDATE_CACHE_TTL_SEC = 6 * 3600
 
 SHELL_WRAPPER_RE = re.compile(
     r"^(?:/opt/homebrew/bin/bash|/bin/bash|/bin/zsh|/usr/bin/env\s+\w+|bash|zsh)\s+-(?:l?c)\s+(.*)$",
@@ -891,7 +897,12 @@ def run_codex(
                             usage_totals["output_tokens"] += out_t
                             usage_totals["reasoning_output_tokens"] += r_t
                             emit_progress(
-                                quiet, f"turn done (in={in_t}, cached={c_t}, out={out_t})"
+                                quiet,
+                                (
+                                    f"turn done (in={_fmt_tok_compact(in_t)}, "
+                                    f"cached={_fmt_tok_compact(c_t)}, "
+                                    f"out={_fmt_tok_compact(out_t)})"
+                                ),
                             )
                             if syncer is not None:
                                 syncer.state["usage"] = dict(usage_totals)
@@ -1243,6 +1254,8 @@ def collect_usage_stats(
         ]
 
     now_local = datetime.now().astimezone()
+    today = now_local.date()
+    heatmap_start = today - timedelta(weeks=12, days=today.weekday())
     today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     today_ts = today_start.timestamp()
     cutoffs: dict[str, float | None] = {
@@ -1255,24 +1268,22 @@ def collect_usage_stats(
 
     today_records: list[dict[str, Any]] = []
     period_records: list[dict[str, Any]] = []
-    for rec in all_records:
-        ts = _parse_record_timestamp(rec)
-        if ts is not None and ts >= today_ts:
-            today_records.append(rec)
-        if cutoff_ts is None or (ts is not None and ts >= cutoff_ts):
-            period_records.append(rec)
-
     model_groups: dict[str, list[dict[str, Any]]] = {}
     day_groups: dict[str, list[dict[str, Any]]] = {}
-    for rec in period_records:
+    heatmap_groups: dict[date, list[dict[str, Any]]] = {}
+    for rec in all_records:
+        ts = _parse_record_timestamp(rec)
+        day = datetime.fromtimestamp(ts).date() if ts is not None else None
+        if day is not None and heatmap_start <= day <= today:
+            heatmap_groups.setdefault(day, []).append(rec)
+        if ts is not None and ts >= today_ts:
+            today_records.append(rec)
+        if cutoff_ts is not None and (ts is None or ts < cutoff_ts):
+            continue
+        period_records.append(rec)
         m_key = str(rec.get("model") or "unknown")
         model_groups.setdefault(m_key, []).append(rec)
-        ts = _parse_record_timestamp(rec)
-        day_key = (
-            datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
-            if ts is not None
-            else "unknown"
-        )
+        day_key = day.isoformat() if day is not None else "unknown"
         day_groups.setdefault(day_key, []).append(rec)
 
     by_model = [
@@ -1288,6 +1299,31 @@ def collect_usage_stats(
     by_day.sort(key=lambda item: str(item["date"]), reverse=True)
     by_day = by_day[:30]
 
+    days: list[dict[str, Any]] = []
+    for offset in range((today - heatmap_start).days + 1):
+        day = heatmap_start + timedelta(days=offset)
+        usage = _aggregate_usage_records(heatmap_groups.get(day, []))
+        days.append({
+            "date": day.isoformat(),
+            "weekday": day.weekday(),
+            "runs": usage["runs"],
+            "total_tokens": usage["total_tokens"],
+            "cached_input_tokens": usage["cached_input_tokens"],
+            "cache_hit_rate": usage["cache_hit_rate"],
+            "level": 0,
+        })
+
+    max_tokens = max(day["total_tokens"] for day in days)
+    intensity_key = "total_tokens" if max_tokens else "runs"
+    peak = max_tokens or max(day["runs"] for day in days)
+    active_days = 0
+    for day_row in days:
+        if day_row["runs"] or day_row["total_tokens"]:
+            active_days += 1
+            # Compare to the quartile boundaries without rounding the ratio.
+            amount = 4 * day_row[intensity_key]
+            day_row["level"] = 1 + sum(amount > quartile * peak for quartile in (1, 2, 3))
+
     return {
         "period": period,
         "model_filter": normalized_filter,
@@ -1296,15 +1332,29 @@ def collect_usage_stats(
         "today": _aggregate_usage_records(today_records),
         "by_model": by_model,
         "by_day": by_day,
+        "heatmap": {
+            "days": days,
+            "max_tokens": max_tokens,
+            "active_days": active_days,
+            "total_days": len(days),
+        },
     }
 
 
 def _fmt_tok_compact(n: int) -> str:
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.2f}M"
-    if n >= 1_000:
-        return f"{n / 1_000:.1f}k"
-    return str(n)
+    sign = "-" if n < 0 else ""
+    a = abs(int(n))
+    if a < 1_000:
+        return f"{sign}{a}"
+    units = ("K", "M", "B", "T")
+    idx = 0
+    val = a / 1_000.0
+    while val >= 999.95 and idx < len(units) - 1:
+        val /= 1_000.0
+        idx += 1
+    decimals = 1 if val >= 100 else 2
+    text = f"{val:.{decimals}f}".rstrip("0").rstrip(".")
+    return f"{sign}{text}{units[idx]}"
 
 
 def format_usage_report(stats: dict[str, Any]) -> str:
@@ -1349,6 +1399,24 @@ def format_usage_report(stats: dict[str, Any]) -> str:
         ),
     ]
 
+    heatmap = stats.get("heatmap") or {}
+    heatmap_days = heatmap.get("days") or []
+    if heatmap_days:
+        strip = "".join("·░▒▓█"[day["level"]] for day in heatmap_days[-14:])
+        active_days = heatmap["active_days"]
+        peak_summary = "none"
+        if active_days:
+            if heatmap["max_tokens"]:
+                peak_day = max(heatmap_days, key=lambda day: day["total_tokens"])
+                peak_summary = f"{peak_day['date']} ({_fmt_tok_compact(int(peak_day['total_tokens']))} tok)"
+            else:
+                peak_day = max(heatmap_days, key=lambda day: day["runs"])
+                peak_summary = f"{peak_day['date']} ({peak_day['runs']:,} runs)"
+        lines.append(
+            f"- **Last 14 days** `{strip}` | {active_days}/{heatmap['total_days']} active days "
+            f"| peak day {peak_summary}"
+        )
+
     by_model = stats.get("by_model") or []
     if by_model:
         lines.extend(
@@ -1388,6 +1456,443 @@ def format_usage_report(stats: dict[str, Any]) -> str:
                 f"(cached={_fmt_tok_compact(int(day_row['cached_input_tokens']))}, hit={d_hit})"
             )
 
+    return "\n".join(lines)
+
+
+def _parse_github_repo_slug(remote_url: str | None) -> str | None:
+    if not remote_url:
+        return None
+    m = re.search(
+        r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$",
+        remote_url.strip(),
+    )
+    return m.group(1) if m else None
+
+
+def load_install_meta(base_dir: Path | None = None) -> dict[str, Any]:
+    """Load install_meta.json from installed plugin/skill dir, or inspect Git repo directly."""
+    candidates: list[Path] = []
+    if base_dir is not None:
+        candidates.append(base_dir / "install_meta.json")
+    candidates.extend([SKILL_DIR / "install_meta.json", SCRIPT_DIR.parent / "install_meta.json"])
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+
+    if is_git_repo(SCRIPT_DIR):
+        try:
+            root = get_git_root(SCRIPT_DIR)
+            commit_res = run_git(root, ["rev-parse", "HEAD"], timeout=5)
+            short_res = run_git(root, ["rev-parse", "--short", "HEAD"], timeout=5)
+            branch_res = run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)
+            remote_res = run_git(root, ["remote", "get-url", "origin"], timeout=5)
+            commit = commit_res.stdout.strip() if commit_res.returncode == 0 else None
+            short_commit = short_res.stdout.strip() if short_res.returncode == 0 else None
+            branch = branch_res.stdout.strip() if branch_res.returncode == 0 else DEFAULT_UPDATE_BRANCH
+            if not branch or branch == "HEAD":
+                branch = DEFAULT_UPDATE_BRANCH
+            remote_url = remote_res.stdout.strip() if remote_res.returncode == 0 else None
+            return {
+                "repo": _parse_github_repo_slug(remote_url) or DEFAULT_UPDATE_REPO,
+                "remote_url": remote_url,
+                "branch": branch,
+                "commit": commit or None,
+                "short_commit": short_commit or None,
+                "source_repo_dir": str(root),
+            }
+        except Exception:
+            pass
+
+    return {
+        "repo": DEFAULT_UPDATE_REPO,
+        "branch": DEFAULT_UPDATE_BRANCH,
+    }
+
+
+def _github_api_get_json(url: str, timeout: int = 5) -> dict[str, Any]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "codex-worker",
+    }
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected GitHub API JSON response.")
+        return data
+
+
+def _fetch_github_latest_commit(
+    repo: str, branch: str, local_commit: str | None
+) -> dict[str, Any]:
+    url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    data = _github_api_get_json(url, timeout=5)
+    remote_commit = str(data.get("sha") or "").strip()
+    if not remote_commit:
+        raise ValueError("GitHub API returned empty commit SHA.")
+    commit_obj = data.get("commit") if isinstance(data.get("commit"), dict) else {}
+    raw_msg = str(commit_obj.get("message") or "").splitlines()
+    latest_msg = raw_msg[0].strip() if raw_msg else ""
+    committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+    author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+    latest_date = str(committer.get("date") or author.get("date") or "")
+
+    result: dict[str, Any] = {
+        "remote_commit": remote_commit,
+        "remote_short_commit": remote_commit[:7],
+        "latest_commit_message": latest_msg or None,
+        "latest_commit_date": latest_date or None,
+        "commits_behind": None,
+        "recent_commits": [],
+        "compare_url": str(data.get("html_url") or f"https://github.com/{repo}"),
+        "method": "github_api",
+    }
+
+    if local_commit and not remote_commit.startswith(local_commit) and not local_commit.startswith(remote_commit):
+        try:
+            cmp_url = f"https://api.github.com/repos/{repo}/compare/{local_commit}...{branch}"
+            cmp_data = _github_api_get_json(cmp_url, timeout=5)
+            ahead_by = cmp_data.get("ahead_by")
+            if isinstance(ahead_by, int):
+                result["commits_behind"] = ahead_by
+            if isinstance(cmp_data.get("html_url"), str) and cmp_data["html_url"]:
+                result["compare_url"] = cmp_data["html_url"]
+            raw_commits = cmp_data.get("commits")
+            if isinstance(raw_commits, list):
+                recent: list[dict[str, str]] = []
+                for entry in reversed(raw_commits[-5:]):
+                    if not isinstance(entry, dict):
+                        continue
+                    c_sha = str(entry.get("sha") or "")[:7]
+                    c_obj = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
+                    c_msg_lines = str(c_obj.get("message") or "").splitlines()
+                    c_msg = c_msg_lines[0].strip() if c_msg_lines else ""
+                    c_committer = (
+                        c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
+                    )
+                    c_date = str(c_committer.get("date") or "")
+                    if c_sha:
+                        recent.append({"sha": c_sha, "message": c_msg, "date": c_date})
+                result["recent_commits"] = recent
+        except Exception:
+            pass
+
+    return result
+
+
+def _fetch_git_ls_remote_commit(remote_url: str, branch: str) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc = subprocess.run(
+        ["git", "ls-remote", "--heads", remote_url, branch],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"git ls-remote failed: {detail}")
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if parts and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+            sha = parts[0]
+            return {
+                "remote_commit": sha,
+                "remote_short_commit": sha[:7],
+                "latest_commit_message": None,
+                "latest_commit_date": None,
+                "commits_behind": None,
+                "recent_commits": [],
+                "compare_url": None,
+                "method": "git_ls_remote",
+            }
+    raise RuntimeError(f"Branch '{branch}' not found at {remote_url}")
+
+
+def _can_auto_update_repo(source_repo_dir: str | None) -> bool:
+    if not source_repo_dir:
+        return False
+    p = Path(source_repo_dir)
+    return p.is_dir() and (p / "install.py").is_file() and is_git_repo(p)
+
+
+def check_github_update(
+    data_dir: Path,
+    *,
+    force: bool = False,
+    repo: str | None = None,
+    branch: str | None = None,
+    install_base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Check GitHub (or git ls-remote fallback) for newer commits with 6h caching."""
+    meta = load_install_meta(install_base_dir)
+    target_repo = (
+        (repo or os.environ.get("CODEX_WORKER_UPDATE_REPO") or meta.get("repo") or DEFAULT_UPDATE_REPO)
+        .strip()
+    )
+    target_branch = (
+        (
+            branch
+            or os.environ.get("CODEX_WORKER_UPDATE_BRANCH")
+            or meta.get("branch")
+            or DEFAULT_UPDATE_BRANCH
+        )
+        .strip()
+    )
+    local_commit = meta.get("commit") if isinstance(meta.get("commit"), str) else None
+    local_short = (
+        meta.get("short_commit")
+        if isinstance(meta.get("short_commit"), str)
+        else (local_commit[:7] if local_commit else None)
+    )
+    source_repo_dir = (
+        str(meta["source_repo_dir"])
+        if isinstance(meta.get("source_repo_dir"), str) and meta["source_repo_dir"]
+        else None
+    )
+    can_auto = _can_auto_update_repo(source_repo_dir)
+    update_cmd = (
+        f"cd {shlex.quote(source_repo_dir)} && git pull --ff-only && python3 install.py"
+        if source_repo_dir
+        else None
+    )
+
+    cache_path = data_dir / UPDATE_CACHE_FILENAME
+    if not force and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("ok") is True
+                and cached.get("repo") == target_repo
+                and cached.get("branch") == target_branch
+                and cached.get("local_commit") == local_commit
+                and isinstance(cached.get("checked_at"), (int, float))
+                and (time.time() - float(cached["checked_at"])) < UPDATE_CACHE_TTL_SEC
+            ):
+                cached["cached"] = True
+                cached["can_auto_update"] = can_auto
+                cached["source_repo_dir"] = source_repo_dir
+                cached["update_command"] = update_cmd
+                return cached
+        except Exception:
+            pass
+
+    remote_info: dict[str, Any] | None = None
+    api_err: str | None = None
+    try:
+        remote_info = _fetch_github_latest_commit(target_repo, target_branch, local_commit)
+    except Exception as exc:
+        api_err = str(exc)
+
+    if remote_info is None:
+        fallback_remote = (
+            str(meta["remote_url"])
+            if isinstance(meta.get("remote_url"), str) and meta["remote_url"]
+            else f"git@github.com:{target_repo}.git"
+        )
+        try:
+            remote_info = _fetch_git_ls_remote_commit(fallback_remote, target_branch)
+        except Exception as ls_exc:
+            return {
+                "ok": False,
+                "update_available": False,
+                "repo": target_repo,
+                "branch": target_branch,
+                "local_commit": local_commit,
+                "local_short_commit": local_short,
+                "remote_commit": None,
+                "remote_short_commit": None,
+                "commits_behind": None,
+                "latest_commit_message": None,
+                "latest_commit_date": None,
+                "recent_commits": [],
+                "compare_url": f"https://github.com/{target_repo}",
+                "source_repo_dir": source_repo_dir,
+                "can_auto_update": can_auto,
+                "update_command": update_cmd,
+                "method": None,
+                "checked_at": time.time(),
+                "cached": False,
+                "error": f"GitHub API failed ({api_err}); git ls-remote failed ({ls_exc})",
+            }
+
+    remote_commit = str(remote_info["remote_commit"])
+    remote_short = str(remote_info["remote_short_commit"])
+    update_available = bool(
+        local_commit
+        and remote_commit
+        and not remote_commit.startswith(local_commit)
+        and not local_commit.startswith(remote_commit)
+    )
+    compare_url = remote_info.get("compare_url")
+    if not compare_url:
+        if update_available and local_short:
+            compare_url = f"https://github.com/{target_repo}/compare/{local_short}...{remote_short}"
+        else:
+            compare_url = f"https://github.com/{target_repo}"
+
+    result = {
+        "ok": True,
+        "update_available": update_available,
+        "repo": target_repo,
+        "branch": target_branch,
+        "local_commit": local_commit,
+        "local_short_commit": local_short,
+        "remote_commit": remote_commit,
+        "remote_short_commit": remote_short,
+        "commits_behind": remote_info.get("commits_behind"),
+        "latest_commit_message": remote_info.get("latest_commit_message"),
+        "latest_commit_date": remote_info.get("latest_commit_date"),
+        "recent_commits": remote_info.get("recent_commits") or [],
+        "compare_url": compare_url,
+        "source_repo_dir": source_repo_dir,
+        "can_auto_update": can_auto,
+        "update_command": update_cmd,
+        "method": remote_info.get("method"),
+        "checked_at": time.time(),
+        "cached": False,
+        "error": None,
+    }
+    try:
+        atomic_write_json(cache_path, result, indent=None)
+    except OSError:
+        pass
+    return result
+
+
+def apply_local_update(
+    data_dir: Path,
+    *,
+    install_base_dir: Path | None = None,
+    skip_reload: bool = False,
+) -> dict[str, Any]:
+    """Pull fast-forward updates from origin into source repo and reinstall."""
+    meta = load_install_meta(install_base_dir)
+    source_raw = meta.get("source_repo_dir")
+    if not isinstance(source_raw, str) or not source_raw.strip():
+        return {
+            "ok": False,
+            "error": "Cannot locate local source git repository to update.",
+        }
+    source_repo = Path(source_raw)
+    if not _can_auto_update_repo(str(source_repo)):
+        return {
+            "ok": False,
+            "error": f"Source directory is not an updatable git repository: {source_repo}",
+        }
+
+    st_res = run_git(source_repo, ["status", "--porcelain"], timeout=5)
+    if st_res.returncode != 0:
+        return {"ok": False, "error": f"git status failed: {st_res.stderr.strip()}"}
+    if st_res.stdout.strip():
+        return {
+            "ok": False,
+            "error": "Local repository has uncommitted changes; commit or stash them before updating.",
+        }
+
+    branch = str(meta.get("branch") or DEFAULT_UPDATE_BRANCH).strip() or DEFAULT_UPDATE_BRANCH
+    before_res = run_git(source_repo, ["rev-parse", "--short", "HEAD"], timeout=5)
+    before_commit = before_res.stdout.strip() if before_res.returncode == 0 else None
+
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    pull_proc = subprocess.run(
+        ["git", "-C", str(source_repo), "pull", "--ff-only", "origin", branch],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    if pull_proc.returncode != 0:
+        detail = (pull_proc.stderr or pull_proc.stdout).strip() or f"exit {pull_proc.returncode}"
+        return {"ok": False, "error": f"git pull --ff-only failed: {detail}"}
+
+    after_short_res = run_git(source_repo, ["rev-parse", "--short", "HEAD"], timeout=5)
+    after_full_res = run_git(source_repo, ["rev-parse", "HEAD"], timeout=5)
+    after_commit = after_short_res.stdout.strip() if after_short_res.returncode == 0 else None
+    after_full = after_full_res.stdout.strip() if after_full_res.returncode == 0 else None
+
+    install_cmd = [sys.executable, str(source_repo / "install.py"), "--skip-doctor"]
+    if skip_reload:
+        install_cmd.append("--skip-reload")
+    inst_proc = subprocess.run(
+        install_cmd,
+        cwd=str(source_repo),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if inst_proc.returncode != 0:
+        detail = (inst_proc.stderr or inst_proc.stdout).strip() or f"exit {inst_proc.returncode}"
+        return {"ok": False, "error": f"install.py failed: {detail}"}
+
+    cache_path = data_dir / UPDATE_CACHE_FILENAME
+    if cache_path.is_file():
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+
+    updated = bool(before_commit and after_commit and before_commit != after_commit)
+    msg = (
+        f"Updated {before_commit} -> {after_commit} and reinstalled plugin."
+        if updated
+        else f"Already at {after_commit or 'latest'}; reinstalled plugin."
+    )
+    return {
+        "ok": True,
+        "updated": updated,
+        "before_commit": before_commit,
+        "after_commit": after_commit,
+        "after_full_commit": after_full,
+        "source_repo_dir": str(source_repo),
+        "message": msg,
+    }
+
+
+def format_update_report(info: dict[str, Any]) -> str:
+    """Format GitHub update check info as concise Markdown."""
+    if not info.get("ok"):
+        return f"### Codex Worker Update Check Failed\n- Error: `{info.get('error')}`"
+
+    repo = info.get("repo") or DEFAULT_UPDATE_REPO
+    branch = info.get("branch") or DEFAULT_UPDATE_BRANCH
+    local_s = info.get("local_short_commit") or "unknown"
+    remote_s = info.get("remote_short_commit") or "unknown"
+    behind = info.get("commits_behind")
+
+    if info.get("update_available"):
+        behind_note = f" ({behind} commits behind)" if isinstance(behind, int) else ""
+        status_line = f"**Update available**{behind_note}: `{local_s}` → `{remote_s}`"
+    else:
+        status_line = f"**Up to date** on `{repo}@{branch}` (`{local_s}`)"
+
+    lines = [
+        f"### Codex Worker Update Check (`{repo}@{branch}`)",
+        f"- {status_line}",
+    ]
+    if info.get("latest_commit_message"):
+        lines.append(f"- Latest commit: `{remote_s}` — {info['latest_commit_message']}")
+    recent = info.get("recent_commits") or []
+    if recent:
+        lines.append("- Recent commits:")
+        for c in recent:
+            lines.append(f"  - `{c.get('sha')}` {c.get('message')}")
+    if info.get("compare_url"):
+        lines.append(f"- Compare: {info['compare_url']}")
+    if info.get("update_available") and info.get("update_command"):
+        lines.append(f"- Update command: `{info['update_command']}`")
     return "\n".join(lines)
 
 
@@ -1656,6 +2161,29 @@ def main() -> int:
         help="Print a Markdown summary table instead of JSON.",
     )
 
+    p_check_upd = subparsers.add_parser(
+        "check-update", help="Check GitHub for newer commits of codex-worker."
+    )
+    p_check_upd.add_argument(
+        "--force", action="store_true", help="Bypass the 6-hour local update check cache."
+    )
+    p_check_upd.add_argument("--repo", default=None, help="Override GitHub owner/repo.")
+    p_check_upd.add_argument("--branch", default=None, help="Override GitHub branch.")
+    p_check_upd.add_argument("--data-dir", default=None, help="Override plugin data directory.")
+    p_check_upd.add_argument(
+        "--table", action="store_true", help="Print a Markdown summary instead of JSON."
+    )
+
+    p_upd = subparsers.add_parser(
+        "update", help="Pull fast-forward updates from origin and reinstall locally."
+    )
+    p_upd.add_argument("--data-dir", default=None, help="Override plugin data directory.")
+    p_upd.add_argument(
+        "--skip-reload",
+        action="store_true",
+        help="Skip refreshing the running Antigravity MCP server.",
+    )
+
     args = parser.parse_args()
     if args.subcommand == "doctor":
         return run_doctor()
@@ -1671,6 +2199,29 @@ def main() -> int:
         else:
             print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0
+    if args.subcommand == "check-update":
+        data_dir = (
+            Path(args.data_dir).expanduser()
+            if args.data_dir
+            else get_shared_runs_dir().parent
+        )
+        info = check_github_update(
+            data_dir, force=args.force, repo=args.repo, branch=args.branch
+        )
+        if args.table:
+            print(format_update_report(info))
+        else:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0 if info.get("ok") else 1
+    if args.subcommand == "update":
+        data_dir = (
+            Path(args.data_dir).expanduser()
+            if args.data_dir
+            else get_shared_runs_dir().parent
+        )
+        res = apply_local_update(data_dir, skip_reload=args.skip_reload)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     codex_bin = find_codex_bin()
     codex_home = get_codex_home()

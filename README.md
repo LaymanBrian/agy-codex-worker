@@ -7,7 +7,7 @@ Antigravity MCP App 插件、独立 CLI Skill 与混合编排工作流（基于�
 - **白名单配置隔离（`isolated` 模式）**：通过 `--ignore-user-config` 跳过 `~/.codex/config.toml` 中的桌面插件、MCP、Hooks 与 Memories，仅白名单提取 `model`、`model_provider`、`model_reasoning_effort`、provider 配置及 `features.shell_snapshot` 等必要项。
 - **MCP App 实时过程面板（`codex_worker`）**：
   - `start_codex_task` 动态读取 `~/.codex/config.toml`（以及可选的 `worker.config.toml` 覆盖）中的 `model` 与 `model_reasoning_effort`（忽略调用方传入的降档或旧模型参数），默认开启 `persist = true`（方便跨轮 `session_id` 续跑与 `fork_from_session_id` / `codex_run.py fork` 并行分叉复用 Prompt 缓存），`timeout = 1200s`。
-  - 提供 `wait_codex_task`、`open_codex_panel` 与 `get_codex_usage`，支持对话内联卡片、侧边栏多 Tab 监控以及按周期/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`）。
+  - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏多 Tab 监控、按周期/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`），以及 GitHub 更新检查与面板一键「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
 - **混合编排 Skill（`codex-orchestrator`）**：
   - **主模型（Planner / Reviewer）**：调研、拆解任务、显式分派及最终 Diff Review。
   - **Codex Worker（`/codex-worker-mcp`）**：在 `workspace-write` / `read-only` 沙盒内承担编码、重构、单测与只读分析。
@@ -27,6 +27,7 @@ python3 install.py
 - `--plugin-only` / `--skill-only`：仅安装 MCP 插件或仅安装独立 CLI Skill
 - `--skills-dir` / `--plugins-dir` / `--codex-home`：自定义目标安装目录
 - `--skip-doctor`：跳过末尾 `codex_run.py doctor` 自检
+- `--skip-reload`：跳过安装后自动通知 Antigravity 热重载 MCP Server
 
 ## 环境自检
 
@@ -58,7 +59,10 @@ python3 ~/.gemini/config/plugins/codex-in-anti/server/codex_run.py doctor
   - **多路并发扇出**：先跑预热轮拿到 `base_session_id`，再为并行任务分别传入 `fork_from_session_id=base_session_id`。
 
 - **实时进度与监控面板**：
-  让助手打开 Codex Worker 面板（触发 `open_codex_panel`），即可在侧边栏通过多 Tab 实时查看所有运行中/历史任务（含外部 CLI 启动的任务，带 `CLI` 徽章）的命令输出、文件变更与 Token / 缓存命中统计，点击顶部「用量」按钮可查看全部/今日/7天/30天及按模型汇总的 Token 消耗；也可直接询问助手调用 `get_codex_usage` 获取统计报告，并支持随时点击「停止」中止运行中的任务及子进程组。
+  让助手打开 Codex Worker 面板（触发 `open_codex_panel`），即可在侧边栏通过多 Tab 实时查看所有运行中/历史任务（含外部 CLI 启动的任务，带 `CLI` 徽章）的命令输出、文件变更与 Token / 缓存命中统计：
+  - 点击顶部 **「用量」** 可查看全部/今日/7天/30天及按模型汇总的 Token 消耗。抽屉内的历史用量热力图覆盖 13 个自然周，点击日期可查看当天的运行次数、Token 用量和缓存命中率（也可直接询问助手调用 `get_codex_usage`）；
+  - 点击顶部 **「更新 / 有更新」** 可对比 GitHub 最新提交，若本地源码仓库工作区干净，可直接点击 **「立即更新」** 一键拉取更新并重装热重载（也可在对话中调用 `check_codex_update`）；
+  - 支持随时点击 **「停止」** 中止运行中的任务及子进程组。
 
 ### 2. 在终端直接使用 CLI（`codex_run.py`）
 
@@ -93,6 +97,10 @@ python3 "$SCRIPT" fork -C /path/to/repo --worktree feat-b "<BASE_SESSION_ID>" \
 # 5) 查看历史/今日/按模型的 Token 使用量与缓存命中率
 python3 "$SCRIPT" stats --period all --table
 python3 "$SCRIPT" stats --period today --table
+
+# 6) 检查 GitHub 更新并一键拉取重装
+python3 "$SCRIPT" check-update --force --table
+python3 "$SCRIPT" update
 ```
 
 ### 3. 缓存复用与并行隔离最佳实践

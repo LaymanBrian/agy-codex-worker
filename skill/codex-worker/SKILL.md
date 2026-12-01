@@ -107,6 +107,13 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period today --table
 ```
 
+### 8. Check & Apply Updates (`check-update` / `update`)
+Check GitHub for newer commits (6-hour cache by default, or pass `--force`) and optionally pull + reinstall when the local clone is clean:
+```bash
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py check-update --force --table
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py update
+```
+
 ## Prompting Checklist (Before Delegating)
 
 Every delegation prompt should state:

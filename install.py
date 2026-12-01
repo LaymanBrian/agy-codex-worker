@@ -15,10 +15,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -144,6 +146,54 @@ def build_mcp_config(template_cfg: dict, codex_bin: str | None) -> dict:
     return cfg
 
 
+def _parse_github_repo_slug(remote_url: str | None) -> str | None:
+    if not remote_url:
+        return None
+    text = remote_url.strip()
+    m = re.search(r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$", text)
+    return m.group(1) if m else None
+
+
+def _run_git_text(repo_root: Path, args: list[str]) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            return val or None
+    except Exception:
+        pass
+    return None
+
+
+def collect_install_meta(repo_root: Path) -> dict[str, object]:
+    """Capture Git origin, branch, commit, and source path metadata at install time."""
+    commit = _run_git_text(repo_root, ["rev-parse", "HEAD"])
+    short_commit = _run_git_text(repo_root, ["rev-parse", "--short", "HEAD"])
+    branch = _run_git_text(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if not branch or branch == "HEAD":
+        branch = "main"
+    commit_date = _run_git_text(repo_root, ["log", "-1", "--format=%cI"])
+    commit_message = _run_git_text(repo_root, ["log", "-1", "--format=%s"])
+    remote_url = _run_git_text(repo_root, ["remote", "get-url", "origin"])
+    repo_slug = _parse_github_repo_slug(remote_url) or "LaymanBrian/agy-codex-worker"
+    return {
+        "repo": repo_slug,
+        "remote_url": remote_url,
+        "branch": branch,
+        "commit": commit,
+        "short_commit": short_commit,
+        "commit_date": commit_date,
+        "commit_message": commit_message,
+        "source_repo_dir": str(repo_root),
+        "installed_at": time.time(),
+    }
+
+
 def install_skill(repo_root: Path, skills_dir: Path) -> Path:
     target_skill_dir = skills_dir / "codex-worker"
     target_scripts_dir = target_skill_dir / "scripts"
@@ -159,6 +209,10 @@ def install_skill(repo_root: Path, skills_dir: Path) -> Path:
     shutil.copy2(
         src_skill / "resources" / "handoff_schema.json",
         target_resources_dir / "handoff_schema.json",
+    )
+    (target_skill_dir / "install_meta.json").write_text(
+        json.dumps(collect_install_meta(repo_root), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
     make_executable(dest_script)
     return dest_script
@@ -202,6 +256,10 @@ def install_plugin(repo_root: Path, plugins_dir: Path) -> Path:
     shutil.copy2(src_plugin / "server" / "mcp_server.py", dest_mcp_server)
     shutil.copy2(src_plugin / "server" / "codex_run.py", dest_codex_run)
     shutil.copy2(src_plugin / "server" / "handoff_schema.json", target_server / "handoff_schema.json")
+    (target_plugin / "install_meta.json").write_text(
+        json.dumps(collect_install_meta(repo_root), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     make_executable(dest_mcp_server)
     make_executable(dest_codex_run)
     return dest_codex_run

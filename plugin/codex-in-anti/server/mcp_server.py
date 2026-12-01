@@ -20,6 +20,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -209,6 +211,7 @@ class RunManager:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunState] = {}
         self._lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._prune_old_runs()
 
     def _state_path(self, run_id: str) -> Path:
@@ -779,6 +782,66 @@ class RunManager:
             live_records=live_records,
         )
 
+    def check_update(self, force: bool = False) -> dict[str, Any]:
+        return codex_run.check_github_update(
+            self.data_dir,
+            force=force,
+            install_base_dir=PLUGIN_ROOT,
+        )
+
+    def apply_update(self) -> dict[str, Any]:
+        if not self._update_lock.acquire(blocking=False):
+            return {"ok": False, "error": "An update is already in progress."}
+        try:
+            result = codex_run.apply_local_update(
+                self.data_dir,
+                install_base_dir=PLUGIN_ROOT,
+                skip_reload=True,
+            )
+            if result.get("ok"):
+                csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+                if csrf:
+                    result["auto_reloading"] = True
+                    ls_addr = (
+                        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() or "localhost:5387"
+                    )
+
+                    def _delayed_reload() -> None:
+                        url = (
+                            f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/"
+                            "RefreshMcpServers"
+                        )
+                        body = json.dumps({"serverName": "codex-in-anti_codex_worker"}).encode(
+                            "utf-8"
+                        )
+                        req = urllib.request.Request(
+                            url,
+                            data=body,
+                            headers={
+                                "Content-Type": "application/json",
+                                "x-codeium-csrf-token": csrf,
+                            },
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=5):
+                                pass
+                        except Exception:
+                            pass
+
+                    timer = threading.Timer(0.8, _delayed_reload)
+                    timer.daemon = True
+                    timer.start()
+                else:
+                    result["auto_reloading"] = False
+                    result["message"] = (
+                        f"{result.get('message', '')} Refresh 'codex-in-anti_codex_worker' in "
+                        "MCP Servers (or reopen the panel) to load the new version."
+                    ).strip()
+            return result
+        finally:
+            self._update_lock.release()
+
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._lock:
             state = self._runs.get(run_id)
@@ -984,6 +1047,39 @@ TOOLS_DEF: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "check_codex_update",
+        "title": "Check Codex Worker Update",
+        "description": (
+            "Check GitHub (or git remote fallback) for newer commits of codex-worker, "
+            "using a 6-hour cache unless force=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass the 6-hour cache and query GitHub directly.",
+                },
+            },
+        },
+    },
+    {
+        "name": "apply_codex_update",
+        "title": "Update Codex Worker",
+        "description": (
+            "App-only tool: fast-forward pull the local codex-worker source repository and "
+            "reinstall the plugin when clean."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "get_run_events",
         "title": "Get Run Events",
         "description": "App-only tool: fetch incremental process timeline events for a Codex run.",
@@ -1164,6 +1260,23 @@ class McpServer:
             return {
                 "content": [{"type": "text", "text": codex_run.format_usage_report(stats)}],
                 "structuredContent": stats,
+                "isError": False,
+            }
+
+        if name == "check_codex_update":
+            force = bool(args.get("force", False))
+            info = self.manager.check_update(force=force)
+            return {
+                "content": [{"type": "text", "text": codex_run.format_update_report(info)}],
+                "structuredContent": info,
+                "isError": not bool(info.get("ok")),
+            }
+
+        if name == "apply_codex_update":
+            res = self.manager.apply_update()
+            return {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                "structuredContent": res,
                 "isError": False,
             }
 

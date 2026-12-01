@@ -27,9 +27,10 @@ Use the `codex_worker` MCP App tools when delegating bounded execution tasks to 
    - **Parallel fan-out across independent modules sharing a common foundation**: run 1 warmup turn (`mode: "write"`, `persist: true`, read-only instructions to inspect shared architecture/types/conventions) to obtain `base_session_id`, then launch parallel `start_codex_task(..., fork_from_session_id=base_session_id)` runs. Share `cwd` when modules touch disjoint directories to maximize prefix cache hit, or pass distinct `worktree` names when Git branch isolation is needed.
    - Keep `mode` and `cwd` consistent across resumed/forked turns so the system prompt prefix stays cache-valid (if an audit will immediately lead to edits, prefer starting in `mode: "write"` with read-only instructions for step 1).
    - Start a fresh session (omit both `session_id` and `fork_from_session_id`) only when switching to an unrelated codebase area or when the existing session's context has grown very large (>200K tokens).
-4. **Side-pane dashboard (`open_codex_panel`) & Usage Stats (`get_codex_usage`)**:
-   - Call `open_codex_panel` when the user asks to view the Codex Worker monitor or review past/parallel runs (the panel also includes a collapsible `用量` drawer for period/per-model token stats).
+4. **Side-pane dashboard (`open_codex_panel`), Usage Stats (`get_codex_usage`), & Update Check (`check_codex_update`)**:
+   - Call `open_codex_panel` when the user asks to view the Codex Worker monitor or review past/parallel runs (the panel also includes collapsible `用量` and `更新` drawers, including a one-click update button when installed from a clean local Git repo).
    - Call `get_codex_usage` (`period`: `all` | `today` | `7d` | `30d`, optional `model`) when the user asks for total/today/per-model Codex token consumption (`input`, `cached`, `output`, `reasoning`) or cache hit rate.
+   - Call `check_codex_update` (`force`: `true` | `false`) when the user asks whether a newer version of `codex-worker` is available on GitHub.
    - It also auto-discovers and live-tracks runs started externally via `codex_run.py` (showing a `CLI` badge), including stopping them if needed.
 5. **Never trust self-reported results blindly**:
    - After `wait_codex_task` finishes, inspect `git diff` or read the changed files and verify critical tests yourself before reporting completion.
