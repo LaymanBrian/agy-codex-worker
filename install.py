@@ -19,6 +19,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 
@@ -61,6 +63,11 @@ def parse_args() -> argparse.Namespace:
         "--skip-doctor",
         action="store_true",
         help="Skip running `codex_run.py doctor` after installation.",
+    )
+    parser.add_argument(
+        "--skip-reload",
+        action="store_true",
+        help="Skip notifying a running Antigravity Language Server to refresh the MCP server.",
     )
     return parser.parse_args()
 
@@ -200,6 +207,42 @@ def install_plugin(repo_root: Path, plugins_dir: Path) -> Path:
     return dest_codex_run
 
 
+def refresh_antigravity_mcp(server_name: str = "codex-in-anti_codex_worker") -> bool:
+    """Best-effort hot-reload of the running MCP server via Antigravity Language Server."""
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not csrf:
+        return False
+
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() or "localhost:5387"
+    url = f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
+    body = json.dumps({"serverName": server_name}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if 200 <= resp.status < 300:
+                print(
+                    f"  -> Reloaded MCP server '{server_name}' via Antigravity Language Server."
+                )
+                return True
+            print(
+                f"  -> Note: MCP reload returned HTTP {resp.status}; restart Antigravity if tools appear stale."
+            )
+            return False
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        print(
+            f"  -> Note: Could not auto-reload MCP server '{server_name}' ({exc}); restart Antigravity if tools appear stale."
+        )
+        return False
+
+
 def main() -> int:
     args = parse_args()
     repo_root = Path(__file__).resolve().parent
@@ -236,6 +279,8 @@ def main() -> int:
             f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugins_dir / 'codex-in-anti'}"
         )
         plugin_codex_run = install_plugin(repo_root, plugins_dir)
+        if not args.skip_reload:
+            refresh_antigravity_mcp()
         if doctor_script is None:
             doctor_script = plugin_codex_run
         step += 1

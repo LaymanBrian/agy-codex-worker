@@ -74,7 +74,16 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py resume \
   --prompt "<follow-up fix or refinement>"
 ```
 
-### 4. Read-Only Investigation
+### 4. Fork Session for Parallel Fan-Out (`fork`)
+Branch a warmed-up persisted session (`<base_session_id>`) into independent parallel workers that share the cached codebase prefix without polluting each other's history (optionally pass `--worktree <name>` for Git branch isolation):
+```bash
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py fork \
+  -C "<workdir>" \
+  "<base_session_id>" \
+  --prompt "<bounded task for module A>"
+```
+
+### 5. Read-Only Investigation
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   -C "<workdir>" \
@@ -82,7 +91,7 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   --prompt "Investigate ... and list root causes without modifying files."
 ```
 
-### 5. Tuning Model, Config Mode, and Scope
+### 6. Tuning Model, Config Mode, and Scope
 - Switch config isolation mode: `--config-mode isolated|profile|inherit` (default: `isolated`)
 - Switch model: `-m <model_name>`
 - Adjust reasoning effort: `--effort low|medium|high|xhigh` (default inherited from `~/.codex/config.toml` / `worker.config.toml`)
@@ -90,6 +99,13 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 - Suppress live stderr milestones: `--quiet`
 - Disable syncing CLI progress to the MCP panel: `--no-panel-sync`
 - Long prompt from file: `--prompt-file <path>`
+
+### 7. Usage Statistics (`stats`)
+View aggregated Codex token usage (`input`, `cached`, `output`, `reasoning`, and cache hit rate) across all recorded MCP and CLI runs:
+```bash
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period all --table
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period today --table
+```
 
 ## Prompting Checklist (Before Delegating)
 

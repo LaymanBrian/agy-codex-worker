@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ DEFAULT_SCHEMA = (
 )
 DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "codex-worker-runs"
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "codex-worktrees"
+USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
 
 SHELL_WRAPPER_RE = re.compile(
     r"^(?:/opt/homebrew/bin/bash|/bin/bash|/bin/zsh|/usr/bin/env\s+\w+|bash|zsh)\s+-(?:l?c)\s+(.*)$",
@@ -587,6 +589,7 @@ class PanelStateSyncer:
             "duration_sec": None,
             "exit_code": None,
             "session_id": None,
+            "fork_from_session_id": meta.get("fork_from_session_id"),
             "tokens_used": None,
             "usage": None,
             "changed_files": [],
@@ -675,7 +678,7 @@ def append_codex_flags(
     allow_json: bool,
     check_git: bool,
 ) -> dict[str, Any]:
-    """Append Codex CLI flags consistently across `exec`, `resume`, and `review`."""
+    """Append Codex CLI flags consistently across `exec`, `resume`, `fork`, and `review`."""
     isolated_meta: dict[str, Any] = {}
     worker_profile_path = codex_home / "worker.config.toml"
 
@@ -1011,6 +1014,10 @@ def run_codex(
             }
         )
         syncer.write()
+        append_usage_ledger(
+            syncer.state_path.parent.parent.parent,
+            build_usage_record(syncer.state, source="cli"),
+        )
 
     summary: dict[str, object] = {
         "ok": exit_code == 0 and not timed_out,
@@ -1028,6 +1035,360 @@ def run_codex(
     if saw_usage:
         summary["usage"] = usage_totals
     return summary
+
+
+def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any]:
+    """Build a normalized usage ledger entry from a run summary or persisted state dict."""
+    raw_usage = summary.get("usage")
+    norm_usage: dict[str, int] | None = None
+    if isinstance(raw_usage, dict):
+        norm_usage = {
+            "input_tokens": int(raw_usage.get("input_tokens") or 0),
+            "cached_input_tokens": int(raw_usage.get("cached_input_tokens") or 0),
+            "output_tokens": int(raw_usage.get("output_tokens") or 0),
+            "reasoning_output_tokens": int(raw_usage.get("reasoning_output_tokens") or 0),
+        }
+    raw_model = summary.get("model")
+    model_name = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
+    duration = summary.get("duration_sec")
+    if duration is None:
+        duration = summary.get("elapsed_sec")
+    tokens_used = summary.get("tokens_used")
+    return {
+        "run_id": str(summary.get("run_id") or ""),
+        "source": str(summary.get("source") or source),
+        "model": model_name,
+        "effort": summary.get("effort"),
+        "mode": summary.get("mode"),
+        "status": str(summary.get("status") or "unknown"),
+        "started_at": summary.get("started_at"),
+        "finished_at": summary.get("finished_at"),
+        "duration_sec": duration,
+        "tokens_used": (
+            tokens_used
+            if isinstance(tokens_used, int) and not isinstance(tokens_used, bool)
+            else None
+        ),
+        "usage": norm_usage,
+    }
+
+
+def append_usage_ledger(data_dir: Path, record: dict[str, Any]) -> None:
+    """Append one compact JSONL usage record atomically at the OS append level."""
+    if not record.get("run_id"):
+        return
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        ledger_path = data_dir / USAGE_LEDGER_FILENAME
+        payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        fd = os.open(str(ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _parse_record_timestamp(record: dict[str, Any]) -> float | None:
+    for key in ("started_at", "finished_at"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    run_id = str(record.get("run_id") or "")
+    if len(run_id) >= 15:
+        try:
+            dt = datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S")
+            return dt.astimezone().timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    runs = len(records)
+    done_runs = 0
+    error_runs = 0
+    cancelled_runs = 0
+    running_runs = 0
+    duration_sec = 0.0
+    input_tokens = 0
+    cached_input_tokens = 0
+    output_tokens = 0
+    reasoning_output_tokens = 0
+    total_tokens = 0
+
+    for rec in records:
+        status = str(rec.get("status") or "")
+        if status == "done":
+            done_runs += 1
+        elif status == "error":
+            error_runs += 1
+        elif status == "cancelled":
+            cancelled_runs += 1
+        elif status == "running":
+            running_runs += 1
+
+        dur = rec.get("duration_sec")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            duration_sec += float(dur)
+
+        usage = rec.get("usage")
+        if isinstance(usage, dict):
+            in_t = int(usage.get("input_tokens") or 0)
+            c_t = int(usage.get("cached_input_tokens") or 0)
+            out_t = int(usage.get("output_tokens") or 0)
+            r_t = int(usage.get("reasoning_output_tokens") or 0)
+            input_tokens += in_t
+            cached_input_tokens += c_t
+            output_tokens += out_t
+            reasoning_output_tokens += r_t
+            total_tokens += in_t + out_t
+        else:
+            tok = rec.get("tokens_used")
+            if isinstance(tok, int) and not isinstance(tok, bool):
+                total_tokens += tok
+
+    uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
+    cache_hit_rate = (
+        round((cached_input_tokens / input_tokens) * 100, 2) if input_tokens > 0 else None
+    )
+    return {
+        "runs": runs,
+        "done_runs": done_runs,
+        "error_runs": error_runs,
+        "cancelled_runs": cancelled_runs,
+        "running_runs": running_runs,
+        "duration_sec": round(duration_sec, 2),
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": reasoning_output_tokens,
+        "total_tokens": total_tokens,
+        "cache_hit_rate": cache_hit_rate,
+    }
+
+
+def collect_usage_stats(
+    data_dir: Path,
+    *,
+    period: str = "all",
+    model_filter: str | None = None,
+    live_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate Codex token usage across ledger, persisted run dirs, and live runs."""
+    if period not in ("all", "today", "7d", "30d"):
+        raise ValueError("'period' must be one of: all, today, 7d, 30d.")
+
+    by_run_id: dict[str, dict[str, Any]] = {}
+
+    ledger_path = data_dir / USAGE_LEDGER_FILENAME
+    if ledger_path.is_file():
+        try:
+            for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    raw = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(raw, dict) and raw.get("run_id"):
+                    rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+                    by_run_id[rec["run_id"]] = rec
+        except OSError:
+            pass
+
+    runs_dir = data_dir / "runs"
+    if runs_dir.is_dir():
+        try:
+            for child in runs_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                state_file = child / "state.json"
+                if not state_file.is_file():
+                    continue
+                try:
+                    raw = json.loads(state_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(raw, dict):
+                    raw.setdefault("run_id", child.name)
+                    rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+                    by_run_id[rec["run_id"]] = rec
+        except OSError:
+            pass
+
+    if live_records:
+        for raw in live_records:
+            if isinstance(raw, dict) and raw.get("run_id"):
+                rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+                by_run_id[rec["run_id"]] = rec
+
+    normalized_filter = (
+        model_filter.strip()
+        if isinstance(model_filter, str) and model_filter.strip()
+        else None
+    )
+    all_records = list(by_run_id.values())
+    if normalized_filter is not None:
+        target_lower = normalized_filter.lower()
+        all_records = [
+            r
+            for r in all_records
+            if str(r.get("model") or "unknown").strip().lower() == target_lower
+        ]
+
+    now_local = datetime.now().astimezone()
+    today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_ts = today_start.timestamp()
+    cutoffs: dict[str, float | None] = {
+        "all": None,
+        "today": today_ts,
+        "7d": (today_start - timedelta(days=6)).timestamp(),
+        "30d": (today_start - timedelta(days=29)).timestamp(),
+    }
+    cutoff_ts = cutoffs[period]
+
+    today_records: list[dict[str, Any]] = []
+    period_records: list[dict[str, Any]] = []
+    for rec in all_records:
+        ts = _parse_record_timestamp(rec)
+        if ts is not None and ts >= today_ts:
+            today_records.append(rec)
+        if cutoff_ts is None or (ts is not None and ts >= cutoff_ts):
+            period_records.append(rec)
+
+    model_groups: dict[str, list[dict[str, Any]]] = {}
+    day_groups: dict[str, list[dict[str, Any]]] = {}
+    for rec in period_records:
+        m_key = str(rec.get("model") or "unknown")
+        model_groups.setdefault(m_key, []).append(rec)
+        ts = _parse_record_timestamp(rec)
+        day_key = (
+            datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
+            if ts is not None
+            else "unknown"
+        )
+        day_groups.setdefault(day_key, []).append(rec)
+
+    by_model = [
+        {"model": model_name, **_aggregate_usage_records(recs)}
+        for model_name, recs in model_groups.items()
+    ]
+    by_model.sort(key=lambda item: (-int(item["total_tokens"]), -int(item["runs"]), str(item["model"])))
+
+    by_day = [
+        {"date": day_str, **_aggregate_usage_records(recs)}
+        for day_str, recs in day_groups.items()
+    ]
+    by_day.sort(key=lambda item: str(item["date"]), reverse=True)
+    by_day = by_day[:30]
+
+    return {
+        "period": period,
+        "model_filter": normalized_filter,
+        "data_dir": str(data_dir),
+        "totals": _aggregate_usage_records(period_records),
+        "today": _aggregate_usage_records(today_records),
+        "by_model": by_model,
+        "by_day": by_day,
+    }
+
+
+def _fmt_tok_compact(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def format_usage_report(stats: dict[str, Any]) -> str:
+    """Format aggregated usage stats as a concise Markdown summary and table."""
+    totals = stats.get("totals") or {}
+    today = stats.get("today") or {}
+    period = stats.get("period", "all")
+    model_filter = stats.get("model_filter")
+
+    header = f"### Codex Usage ({period})"
+    if model_filter:
+        header += f" — model: `{model_filter}`"
+
+    hit_str = (
+        f"{totals['cache_hit_rate']}%"
+        if totals.get("cache_hit_rate") is not None
+        else "N/A"
+    )
+    today_hit = (
+        f"{today['cache_hit_rate']}%"
+        if today.get("cache_hit_rate") is not None
+        else "N/A"
+    )
+
+    lines = [
+        header,
+        (
+            f"- **Period Total**: {totals.get('runs', 0)} runs "
+            f"(done={totals.get('done_runs', 0)}, error={totals.get('error_runs', 0)}, "
+            f"cancelled={totals.get('cancelled_runs', 0)}) | "
+            f"**Total**: `{_fmt_tok_compact(int(totals.get('total_tokens', 0)))}` "
+            f"({int(totals.get('total_tokens', 0)):,}) | "
+            f"in=`{_fmt_tok_compact(int(totals.get('input_tokens', 0)))}` "
+            f"(cached=`{_fmt_tok_compact(int(totals.get('cached_input_tokens', 0)))}`, hit={hit_str}) | "
+            f"out=`{_fmt_tok_compact(int(totals.get('output_tokens', 0)))}` "
+            f"(reasoning=`{_fmt_tok_compact(int(totals.get('reasoning_output_tokens', 0)))}`)"
+        ),
+        (
+            f"- **Today**: {today.get('runs', 0)} runs | "
+            f"`{_fmt_tok_compact(int(today.get('total_tokens', 0)))}` "
+            f"({int(today.get('total_tokens', 0)):,}) | cache hit={today_hit}"
+        ),
+    ]
+
+    by_model = stats.get("by_model") or []
+    if by_model:
+        lines.extend(
+            [
+                "",
+                "| Model | Runs | Total | Input | Cached (Hit%) | Output | Reasoning |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for row in by_model:
+            r_hit = (
+                f"{row['cache_hit_rate']}%"
+                if row.get("cache_hit_rate") is not None
+                else "N/A"
+            )
+            lines.append(
+                f"| `{row['model']}` | {row['runs']} | "
+                f"{_fmt_tok_compact(int(row['total_tokens']))} | "
+                f"{_fmt_tok_compact(int(row['input_tokens']))} | "
+                f"{_fmt_tok_compact(int(row['cached_input_tokens']))} ({r_hit}) | "
+                f"{_fmt_tok_compact(int(row['output_tokens']))} | "
+                f"{_fmt_tok_compact(int(row['reasoning_output_tokens']))} |"
+            )
+
+    by_day = stats.get("by_day") or []
+    if by_day:
+        lines.extend(["", "**Recent Days**:"])
+        for day_row in by_day[:7]:
+            d_hit = (
+                f"{day_row['cache_hit_rate']}%"
+                if day_row.get("cache_hit_rate") is not None
+                else "N/A"
+            )
+            lines.append(
+                f"- `{day_row['date']}`: {day_row['runs']} runs, "
+                f"`{_fmt_tok_compact(int(day_row['total_tokens']))}` "
+                f"(cached={_fmt_tok_compact(int(day_row['cached_input_tokens']))}, hit={d_hit})"
+            )
+
+    return "\n".join(lines)
 
 
 def run_doctor() -> int:
@@ -1162,7 +1523,7 @@ def run_doctor() -> int:
 
 
 def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "write") -> None:
-    """Register CLI flags shared by `exec`, `resume`, and `review`."""
+    """Register CLI flags shared by `exec`, `resume`, `fork`, and `review`."""
     parser.add_argument("-C", "--cwd", default=".", help="Working directory for Codex.")
     parser.add_argument(
         "--mode",
@@ -1244,6 +1605,24 @@ def main() -> int:
         "--prompt-file", default=None, help="File containing follow-up instructions."
     )
 
+    p_fork = subparsers.add_parser(
+        "fork", help="Fork an existing Codex session into a new independent session."
+    )
+    add_shared_options(p_fork, default_mode="write")
+    p_fork.add_argument(
+        "--worktree",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="NAME",
+        help="Run the forked session inside a newly created isolated Git worktree (optionally named NAME).",
+    )
+    p_fork.add_argument("session_id", help="Base session ID to fork from.")
+    p_fork.add_argument("--prompt", default=None, help="Task instructions for the forked branch.")
+    p_fork.add_argument(
+        "--prompt-file", default=None, help="File containing task instructions."
+    )
+
     p_review = subparsers.add_parser("review", help="Run a read-only code review.")
     add_shared_options(p_review, default_mode="read-only")
     p_review.add_argument("--base", default=None, help="Review changes against a base branch.")
@@ -1258,9 +1637,40 @@ def main() -> int:
 
     subparsers.add_parser("doctor", help="Check local Codex CLI, auth, config, and schema health.")
 
+    p_stats = subparsers.add_parser("stats", help="Show aggregated Codex model token usage statistics.")
+    p_stats.add_argument(
+        "--period",
+        choices=["all", "today", "7d", "30d"],
+        default="all",
+        help="Aggregation time window (default: all).",
+    )
+    p_stats.add_argument("--model", default=None, help="Filter stats to a specific model name.")
+    p_stats.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override plugin data directory containing runs/ and usage_ledger.jsonl.",
+    )
+    p_stats.add_argument(
+        "--table",
+        action="store_true",
+        help="Print a Markdown summary table instead of JSON.",
+    )
+
     args = parser.parse_args()
     if args.subcommand == "doctor":
         return run_doctor()
+    if args.subcommand == "stats":
+        data_dir = (
+            Path(args.data_dir).expanduser()
+            if args.data_dir
+            else get_shared_runs_dir().parent
+        )
+        stats = collect_usage_stats(data_dir, period=args.period, model_filter=args.model)
+        if args.table:
+            print(format_usage_report(stats))
+        else:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0
 
     codex_bin = find_codex_bin()
     codex_home = get_codex_home()
@@ -1278,7 +1688,7 @@ def main() -> int:
     )
     worktree_info: dict[str, str] | None = None
     cwd = initial_cwd
-    if args.subcommand == "exec" and args.worktree is not None:
+    if args.subcommand in ("exec", "fork") and args.worktree is not None:
         worktree_info = create_isolated_worktree(
             initial_cwd, args.worktree if args.worktree else None, run_id
         )
@@ -1340,6 +1750,28 @@ def main() -> int:
                 raise ValueError("Provide a session_id or pass --last.")
             cmd.append(prompt_text)
             has_prompt = True
+        elif args.subcommand == "fork":
+            prompt_text = read_prompt(args.prompt, args.prompt_file)
+            base_sid = str(args.session_id or "").strip()
+            if not base_sid:
+                raise ValueError("Provide a base session_id to fork from.")
+            isolated_meta = append_codex_flags(
+                cmd,
+                args,
+                cwd,
+                output_file,
+                config_mode=effective_config_mode,
+                codex_home=codex_home,
+                sandbox=sandbox,
+                allow_ephemeral=False,
+                allow_schema=True,
+                allow_extra_dirs=True,
+                allow_search=False,
+                allow_json=True,
+                check_git=True,
+            )
+            cmd.extend(["fork", base_sid, prompt_text])
+            has_prompt = True
         elif args.subcommand == "review":
             isolated_meta = append_codex_flags(
                 cmd,
@@ -1383,7 +1815,7 @@ def main() -> int:
             )
         )
         panel_meta: dict[str, Any] | None = None
-        if args.subcommand in ("exec", "resume") and not args.no_panel_sync:
+        if args.subcommand in ("exec", "resume", "fork") and not args.no_panel_sync:
             panel_meta = {
                 "run_id": run_id,
                 "cwd": str(cwd),
@@ -1392,6 +1824,9 @@ def main() -> int:
                 "model": fallback_model,
                 "effort": fallback_effort,
                 "prompt": prompt_text,
+                "fork_from_session_id": (
+                    args.session_id.strip() if args.subcommand == "fork" else None
+                ),
                 "worktree": worktree_info,
                 "started_at": time.time(),
                 "log_file": str(log_file),
@@ -1412,6 +1847,8 @@ def main() -> int:
         cwd=cwd,
     )
     summary["config_mode"] = effective_config_mode
+    if args.subcommand == "fork":
+        summary["fork_from_session_id"] = args.session_id.strip()
     if worktree_info is not None:
         summary["worktree"] = worktree_info
     summary["command"] = sanitize_command_for_meta(cmd, has_prompt)

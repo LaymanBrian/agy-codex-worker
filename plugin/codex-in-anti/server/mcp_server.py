@@ -125,6 +125,7 @@ class RunState:
     prompt: str
     persist: bool = True
     resume_session_id: str | None = None
+    fork_from_session_id: str | None = None
     worktree: dict[str, str] | None = None
     status: str = "running"  # running | done | error | cancelled
     started_at: float = field(default_factory=time.time)
@@ -177,6 +178,7 @@ class RunState:
             "duration_sec": self.duration_sec,
             "exit_code": self.exit_code,
             "session_id": self.session_id,
+            "fork_from_session_id": self.fork_from_session_id,
             "tokens_used": self.tokens_used,
             "usage": self.usage if self.saw_usage else None,
             "changed_files": list(self.changed_files),
@@ -243,6 +245,14 @@ class RunManager:
                     and _is_pid_alive(persisted.get("pid"))
                 ):
                     continue
+                if persisted is not None:
+                    persisted.setdefault("run_id", child.name)
+                    codex_run.append_usage_ledger(
+                        self.data_dir,
+                        codex_run.build_usage_record(
+                            persisted, source=str(persisted.get("source") or "mcp")
+                        ),
+                    )
                 shutil.rmtree(child, ignore_errors=True)
         except Exception:
             pass
@@ -286,6 +296,12 @@ class RunManager:
         resume_sid_str = (
             str(resume_sid).strip() if isinstance(resume_sid, str) and resume_sid.strip() else None
         )
+        fork_sid = params.get("fork_from_session_id")
+        fork_sid_str = (
+            str(fork_sid).strip() if isinstance(fork_sid, str) and fork_sid.strip() else None
+        )
+        if resume_sid_str and fork_sid_str:
+            raise ValueError("Cannot specify both 'session_id' and 'fork_from_session_id'.")
         worktree_arg = params.get("worktree")
         timeout = int(params.get("timeout") or 1200)
 
@@ -331,7 +347,7 @@ class RunManager:
                 config_mode=effective_config_mode,
                 codex_home=codex_home,
                 sandbox=sandbox,
-                allow_ephemeral=(resume_sid_str is None),
+                allow_ephemeral=(resume_sid_str is None and fork_sid_str is None),
                 allow_schema=True,
                 allow_extra_dirs=True,
                 allow_search=False,
@@ -340,6 +356,8 @@ class RunManager:
             )
             if resume_sid_str:
                 cmd.extend(["resume", resume_sid_str, prompt])
+            elif fork_sid_str:
+                cmd.extend(["fork", fork_sid_str, prompt])
             else:
                 cmd.append(prompt)
 
@@ -370,6 +388,7 @@ class RunManager:
                 prompt=prompt,
                 persist=persist,
                 resume_session_id=resume_sid_str,
+                fork_from_session_id=fork_sid_str,
                 worktree=worktree_info,
                 log_file=str(log_file),
                 output_file=str(output_file),
@@ -552,7 +571,12 @@ class RunManager:
                     if not state.error:
                         state.error = f"codex exited with code {state.exit_code}"
             self._persist_state(state)
+            final_summary = state.to_summary_dict()
             state.done_event.set()
+        codex_run.append_usage_ledger(
+            self.data_dir,
+            codex_run.build_usage_record(final_summary, source="mcp"),
+        )
 
     def _handle_json_event(self, state: RunState, evt: dict[str, Any]) -> None:
         etype = evt.get("type")
@@ -741,6 +765,20 @@ class RunManager:
         items = sorted(seen.values(), key=lambda r: float(r.get("started_at") or 0), reverse=True)
         return items[:limit]
 
+    def get_usage_stats(self, period: str = "all", model: str | None = None) -> dict[str, Any]:
+        live_records: list[dict[str, Any]] = []
+        with self._lock:
+            active_states = list(self._runs.values())
+        for state in active_states:
+            with state.lock:
+                live_records.append(state.to_summary_dict())
+        return codex_run.collect_usage_stats(
+            self.data_dir,
+            period=period,
+            model_filter=model,
+            live_records=live_records,
+        )
+
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._lock:
             state = self._runs.get(run_id)
@@ -851,7 +889,18 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "Existing session_id to resume to reuse prompt cache and loaded codebase context instead of starting cold.",
+                    "description": (
+                        "Existing session_id to resume sequentially in place (mutually exclusive "
+                        "with fork_from_session_id) to reuse prompt cache and loaded codebase context."
+                    ),
+                },
+                "fork_from_session_id": {
+                    "type": "string",
+                    "description": (
+                        "Existing base session_id to fork into a new independent session (mutually exclusive "
+                        "with session_id). Lets parallel fan-out tasks reuse a warmed-up base prompt cache "
+                        "without polluting each other's conversation history."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",
@@ -907,6 +956,30 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     {"type": "aux_pane", "title": "Codex Worker"},
                     {"type": "global", "title": "Codex Worker"},
                 ]
+            },
+        },
+    },
+    {
+        "name": "get_codex_usage",
+        "title": "Get Codex Usage Stats",
+        "description": (
+            "Get aggregated Codex model token usage statistics (total, today, per-model, and "
+            "daily breakdown of input, cached, output, reasoning tokens, and cache hit rate)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "period": {
+                    "type": "string",
+                    "enum": ["all", "today", "7d", "30d"],
+                    "default": "all",
+                    "description": "Aggregation time window (default: all).",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model name filter.",
+                },
             },
         },
     },
@@ -1029,9 +1102,14 @@ class McpServer:
                 "view": "run",
                 **summary,
             }
+            fork_note = (
+                f", fork_from={state.fork_from_session_id}"
+                if state.fork_from_session_id
+                else ""
+            )
             text = (
                 f"Started Codex task run_id={state.run_id} (mode={state.mode}, "
-                f"config_mode={state.config_mode}, cwd={state.cwd}). "
+                f"config_mode={state.config_mode}, cwd={state.cwd}{fork_note}). "
                 f"Call wait_codex_task(run_id={state.run_id!r}) next to await completion."
             )
             return {
@@ -1075,6 +1153,17 @@ class McpServer:
                     }
                 ],
                 "structuredContent": payload,
+                "isError": False,
+            }
+
+        if name == "get_codex_usage":
+            period = str(args.get("period") or "all").strip()
+            raw_model = args.get("model")
+            model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
+            stats = self.manager.get_usage_stats(period=period, model=model)
+            return {
+                "content": [{"type": "text", "text": codex_run.format_usage_report(stats)}],
+                "structuredContent": stats,
                 "isError": False,
             }
 
