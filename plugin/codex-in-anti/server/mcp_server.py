@@ -129,6 +129,11 @@ class RunState:
     resume_session_id: str | None = None
     fork_from_session_id: str | None = None
     worktree: dict[str, str] | None = None
+    project_name: str | None = None
+    project_path: str | None = None
+    project_id: str | None = None
+    conversation_id: str | None = None
+    conversation_title: str | None = None
     status: str = "running"  # running | done | error | cancelled
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -169,6 +174,11 @@ class RunState:
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
             "status": self.status,
             "cwd": self.cwd,
+            "project_name": self.project_name,
+            "project_path": self.project_path,
+            "project_id": self.project_id,
+            "conversation_id": self.conversation_id,
+            "conversation_title": self.conversation_title,
             "mode": self.mode,
             "config_mode": self.config_mode,
             "model": self.model,
@@ -210,9 +220,181 @@ class RunManager:
         self.runs_dir = data_dir / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunState] = {}
+        self._reserved_sessions: dict[str, str] = {}
+        self._conv_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._project_id_map: dict[str, str] = {}
         self._lock = threading.Lock()
         self._update_lock = threading.Lock()
+        self._reconcile_orphaned_runs()
         self._prune_old_runs()
+        self._seed_project_id_map()
+
+    def _reconcile_orphaned_runs(self) -> None:
+        """Mark leftover 'running' MCP runs from previous server instances as interrupted."""
+        if not self.runs_dir.is_dir():
+            return
+        now = time.time()
+        try:
+            for child in self.runs_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                state_file = child / "state.json"
+                if not state_file.is_file():
+                    continue
+                data = self._load_persisted_state(child.name)
+                if not isinstance(data, dict) or data.get("status") != "running":
+                    continue
+                source = str(data.get("source") or "mcp")
+                raw_pid = data.get("pid")
+                pid = raw_pid if isinstance(raw_pid, int) else None
+                if source == "cli" and _is_pid_alive(pid):
+                    continue
+                if source != "cli" and pid is not None and _is_pid_alive(pid):
+                    continue
+                started = data.get("started_at")
+                elapsed = data.get("elapsed_sec")
+                if isinstance(started, (int, float)) and isinstance(elapsed, (int, float)):
+                    finished = float(started) + max(0.0, float(elapsed))
+                    duration = round(max(0.0, float(elapsed)), 2)
+                else:
+                    finished = now
+                    duration = (
+                        round(max(0.0, now - float(started)), 2)
+                        if isinstance(started, (int, float))
+                        else 0.0
+                    )
+                data["status"] = "error"
+                data["ok"] = False
+                data["finished_at"] = finished
+                data["duration_sec"] = duration
+                data["elapsed_sec"] = duration
+                data["error"] = (
+                    "External CLI process exited unexpectedly."
+                    if source == "cli"
+                    else "MCP server restarted before this run completed."
+                )
+                try:
+                    codex_run.atomic_write_json(state_file, data)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _seed_project_id_map(self) -> None:
+        """Learn project_path -> Antigravity project_id mappings from recent persisted runs."""
+        if not self.runs_dir.is_dir():
+            return
+        try:
+            for child in sorted(self.runs_dir.iterdir(), reverse=True)[:40]:
+                if not child.is_dir():
+                    continue
+                data = self._load_persisted_state(child.name)
+                if not isinstance(data, dict):
+                    continue
+                ppath = data.get("project_path") or data.get("cwd")
+                pid = data.get("project_id")
+                if isinstance(ppath, str) and ppath and isinstance(pid, str) and pid:
+                    self._project_id_map.setdefault(ppath, pid)
+        except OSError:
+            pass
+
+    def _get_cached_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        cid = conversation_id.strip()
+        if not cid:
+            return None
+        now = time.time()
+        with self._lock:
+            cached = self._conv_cache.get(cid)
+            if cached and (now - cached[0]) < 60.0:
+                return dict(cached[1])
+        info = codex_run.fetch_antigravity_conversation(cid)
+        if info:
+            with self._lock:
+                self._conv_cache[cid] = (now, info)
+            return dict(info)
+        return None
+
+    def _resolve_run_binding(
+        self,
+        cwd: Path,
+        worktree: dict[str, str] | None,
+        *,
+        explicit_conv_id: str | None = None,
+        explicit_conv_title: str | None = None,
+    ) -> dict[str, str | None]:
+        """Resolve project name/path and calling Antigravity conversation metadata."""
+        project_name, project_path = codex_run.resolve_project_identity(cwd, worktree)
+        conv_id = explicit_conv_id.strip() if isinstance(explicit_conv_id, str) and explicit_conv_id.strip() else None
+        conv_title = (
+            explicit_conv_title.strip()
+            if isinstance(explicit_conv_title, str) and explicit_conv_title.strip()
+            else None
+        )
+        project_id: str | None = None
+
+        if conv_id:
+            info = self._get_cached_conversation(conv_id)
+            if info:
+                conv_title = conv_title or info.get("conversation_title")
+                project_id = info.get("project_id")
+        else:
+            convs = codex_run.list_antigravity_conversations(page_size=20)
+            running = [c for c in convs if c.get("run_state") == "RUN_STATE_RUNNING"]
+            chosen: dict[str, Any] | None = None
+            if len(running) == 1:
+                chosen = running[0]
+            elif len(running) > 1 and project_path:
+                with self._lock:
+                    known_pid = self._project_id_map.get(project_path)
+                if known_pid:
+                    matched = [c for c in running if c.get("project_id") == known_pid]
+                    if len(matched) == 1:
+                        chosen = matched[0]
+            if chosen:
+                conv_id = chosen.get("conversation_id")
+                conv_title = conv_title or chosen.get("conversation_title")
+                project_id = chosen.get("project_id")
+                if conv_id:
+                    with self._lock:
+                        self._conv_cache[conv_id] = (time.time(), chosen)
+
+        if project_path and project_id:
+            with self._lock:
+                self._project_id_map[project_path] = project_id
+
+        return {
+            "project_name": project_name,
+            "project_path": project_path,
+            "project_id": project_id,
+            "conversation_id": conv_id,
+            "conversation_title": conv_title,
+        }
+
+    def _find_active_run_for_session_locked(self, session_id: str) -> str | None:
+        """Return active run_id currently using `session_id`, if any (caller holds self._lock)."""
+        reserved_by = self._reserved_sessions.get(session_id)
+        if reserved_by:
+            return reserved_by
+        for run_id, st in self._runs.items():
+            with st.lock:
+                if st.status == "running" and (
+                    st.session_id == session_id or st.resume_session_id == session_id
+                ):
+                    return run_id
+        # Also check active external CLI runs persisted on disk.
+        if self.runs_dir.is_dir():
+            for child in self.runs_dir.iterdir():
+                if not child.is_dir() or child.name in self._runs:
+                    continue
+                persisted = self._load_persisted_state(child.name)
+                if not isinstance(persisted, dict) or persisted.get("status") != "running":
+                    continue
+                if persisted.get("session_id") != session_id:
+                    continue
+                normalized = self._normalize_persisted_state(persisted)
+                if normalized.get("status") == "running":
+                    return str(normalized.get("run_id") or child.name)
+        return None
 
     def _state_path(self, run_id: str) -> Path:
         return self.runs_dir / run_id / "state.json"
@@ -303,35 +485,74 @@ class RunManager:
         fork_sid_str = (
             str(fork_sid).strip() if isinstance(fork_sid, str) and fork_sid.strip() else None
         )
+        raw_conv_id = params.get("conversation_id")
+        explicit_conv_id = (
+            str(raw_conv_id).strip()
+            if isinstance(raw_conv_id, str) and raw_conv_id.strip()
+            else None
+        )
+        raw_conv_title = params.get("conversation_title")
+        explicit_conv_title = (
+            str(raw_conv_title).strip()
+            if isinstance(raw_conv_title, str) and raw_conv_title.strip()
+            else None
+        )
         if resume_sid_str and fork_sid_str:
             raise ValueError("Cannot specify both 'session_id' and 'fork_from_session_id'.")
         worktree_arg = params.get("worktree")
+        if resume_sid_str and worktree_arg is not None:
+            raise ValueError(
+                "Cannot create a new 'worktree' when resuming an existing 'session_id'; "
+                "pass the existing worktree path as 'cwd' instead."
+            )
         timeout = int(params.get("timeout") or 1200)
 
         run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        run_dir = self.runs_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        log_file = run_dir / "codex.log"
-        output_file = run_dir / "output.json"
-
-        effective_config_mode = codex_run.resolve_config_mode(
-            requested_config_mode, no_worker_profile=False, quiet=True
-        )
-        codex_bin = codex_run.find_codex_bin()
-        codex_home = codex_run.get_codex_home()
+        reserved_key: str | None = None
+        with self._lock:
+            if resume_sid_str:
+                active_rid = self._find_active_run_for_session_locked(resume_sid_str)
+                if active_rid is not None:
+                    raise ValueError(
+                        f"Session '{resume_sid_str}' is currently in use by active run '{active_rid}'. "
+                        "Do not resume the same session_id concurrently across parallel tasks (e.g., "
+                        "frontend + backend); omit 'session_id' to start an independent session, or "
+                        "fork from a completed read-only warmup session via 'fork_from_session_id'."
+                    )
+                self._reserved_sessions[resume_sid_str] = run_id
+                reserved_key = resume_sid_str
+            elif fork_sid_str:
+                active_rid = self._find_active_run_for_session_locked(fork_sid_str)
+                if active_rid is not None:
+                    raise ValueError(
+                        f"Cannot fork from session '{fork_sid_str}' while run '{active_rid}' is still "
+                        f"running. Wait for it to finish via wait_codex_task(run_id={active_rid!r}) "
+                        "before fanning out with 'fork_from_session_id'."
+                    )
 
         worktree_info: dict[str, str] | None = None
-        cwd = initial_cwd
-        if worktree_arg is not None and not resume_sid_str:
-            wt_name = (
-                str(worktree_arg).strip()
-                if isinstance(worktree_arg, str) and str(worktree_arg).strip()
-                else None
-            )
-            worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id)
-            cwd = Path(worktree_info["path"])
-
         try:
+            run_dir = self.runs_dir / run_id
+            run_dir.mkdir(parents=True, exist_ok=True)
+            log_file = run_dir / "codex.log"
+            output_file = run_dir / "output.json"
+
+            effective_config_mode = codex_run.resolve_config_mode(
+                requested_config_mode, no_worker_profile=False, quiet=True
+            )
+            codex_bin = codex_run.find_codex_bin()
+            codex_home = codex_run.get_codex_home()
+
+            cwd = initial_cwd
+            if worktree_arg is not None and not resume_sid_str:
+                wt_name = (
+                    str(worktree_arg).strip()
+                    if isinstance(worktree_arg, str) and str(worktree_arg).strip()
+                    else None
+                )
+                worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id)
+                cwd = Path(worktree_info["path"])
+
             ns = argparse.Namespace(
                 model=model_str,
                 effort=effort_str,
@@ -381,6 +602,13 @@ class RunManager:
                 )
             )
 
+            binding = self._resolve_run_binding(
+                initial_cwd,
+                worktree_info,
+                explicit_conv_id=explicit_conv_id,
+                explicit_conv_title=explicit_conv_title,
+            )
+
             state = RunState(
                 run_id=run_id,
                 cwd=str(cwd),
@@ -393,11 +621,19 @@ class RunManager:
                 resume_session_id=resume_sid_str,
                 fork_from_session_id=fork_sid_str,
                 worktree=worktree_info,
+                project_name=binding["project_name"],
+                project_path=binding["project_path"],
+                project_id=binding["project_id"],
+                conversation_id=binding["conversation_id"],
+                conversation_title=binding["conversation_title"],
                 log_file=str(log_file),
                 output_file=str(output_file),
             )
             with self._lock:
                 self._runs[run_id] = state
+                if reserved_key and self._reserved_sessions.get(reserved_key) == run_id:
+                    self._reserved_sessions.pop(reserved_key, None)
+                    reserved_key = None
             with state.lock:
                 self._persist_state(state)
 
@@ -410,6 +646,8 @@ class RunManager:
         except Exception:
             with self._lock:
                 self._runs.pop(run_id, None)
+                if reserved_key and self._reserved_sessions.get(reserved_key) == run_id:
+                    self._reserved_sessions.pop(reserved_key, None)
             codex_run.cleanup_isolated_worktree(worktree_info)
             raise
 
@@ -699,8 +937,30 @@ class RunManager:
                 self._append_event(state, {"kind": "error", "message": state.error})
             self._persist_state(state)
 
+    def _enrich_run_binding(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Backfill project_name/project_path and refresh missing conversation_title."""
+        if not data.get("project_name") or not data.get("project_path"):
+            pname, ppath = codex_run.resolve_project_identity(
+                data.get("cwd"),
+                data.get("worktree") if isinstance(data.get("worktree"), dict) else None,
+                allow_git=False,
+            )
+            if pname and not data.get("project_name"):
+                data["project_name"] = pname
+            if ppath and not data.get("project_path"):
+                data["project_path"] = ppath
+        cid = data.get("conversation_id")
+        if isinstance(cid, str) and cid.strip():
+            info = self._get_cached_conversation(cid)
+            if info:
+                if info.get("conversation_title"):
+                    data["conversation_title"] = info["conversation_title"]
+                if info.get("project_id") and not data.get("project_id"):
+                    data["project_id"] = info["project_id"]
+        return data
+
     def _normalize_persisted_state(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Normalize external/persisted state snapshots and detect dead external CLI processes."""
+        """Normalize external/persisted state snapshots and detect dead external/orphaned processes."""
         if data.get("status") == "running":
             raw_pid = data.get("pid")
             pid = raw_pid if isinstance(raw_pid, int) else None
@@ -711,10 +971,15 @@ class RunManager:
             else:
                 data["status"] = "error"
                 data["ok"] = False
-                data["error"] = "External CLI process exited unexpectedly."
-        return data
+                source = str(data.get("source") or "mcp")
+                data["error"] = (
+                    "External CLI process exited unexpectedly."
+                    if source == "cli"
+                    else "MCP server restarted before this run completed."
+                )
+        return self._enrich_run_binding(data)
 
-    def wait_run(self, run_id: str, timeout: int = 1200) -> dict[str, Any]:
+    def wait_run(self, run_id: str, timeout: int = 150) -> dict[str, Any]:
         with self._lock:
             state = self._runs.get(run_id)
         if state is None:
@@ -726,6 +991,10 @@ class RunManager:
             while persisted.get("status") == "running":
                 if deadline is not None and time.monotonic() >= deadline:
                     persisted["wait_timed_out"] = True
+                    persisted["hint"] = (
+                        f"Worker is still running; call wait_codex_task(run_id={run_id!r}) again "
+                        "to continue waiting."
+                    )
                     break
                 time.sleep(0.5)
                 reloaded = self._load_persisted_state(run_id)
@@ -742,6 +1011,10 @@ class RunManager:
             summary = state.to_summary_dict()
         if not finished:
             summary["wait_timed_out"] = True
+            summary["hint"] = (
+                f"Worker is still running; call wait_codex_task(run_id={run_id!r}) again "
+                "to continue waiting."
+            )
         return summary
 
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
@@ -772,7 +1045,7 @@ class RunManager:
             active_states = list(self._runs.values())
         for state in active_states:
             with state.lock:
-                seen[state.run_id] = state.to_summary_dict()
+                seen[state.run_id] = self._enrich_run_binding(state.to_summary_dict())
 
         if self.runs_dir.is_dir():
             for child in sorted(self.runs_dir.iterdir(), reverse=True):
@@ -975,22 +1248,39 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "session_id": {
                     "type": "string",
                     "description": (
-                        "Existing session_id to resume sequentially in place (mutually exclusive "
-                        "with fork_from_session_id) to reuse prompt cache and loaded codebase context."
+                        "Existing session_id to resume sequentially in place ONLY for follow-up turns "
+                        "on the SAME task/module (mutually exclusive with fork_from_session_id and "
+                        "worktree). NEVER pass the same session_id to two different/parallel tasks "
+                        "(e.g., frontend + backend); omit both session_id and fork_from_session_id "
+                        "for independent tasks."
                     ),
                 },
                 "fork_from_session_id": {
                     "type": "string",
                     "description": (
-                        "Existing base session_id to fork into a new independent session (mutually exclusive "
-                        "with session_id). Lets parallel fan-out tasks reuse a warmed-up base prompt cache "
-                        "without polluting each other's conversation history."
+                        "Completed read-only warmup session_id to fork into a new independent session "
+                        "(mutually exclusive with session_id). Use ONLY when 2+ parallel subtasks "
+                        "share a heavy common foundation (shared schemas/APIs/monorepo conventions); "
+                        "for loosely coupled tasks (e.g., separate frontend/backend), omit both to "
+                        "start clean independent sessions."
                     ),
                 },
                 "timeout": {
                     "type": "integer",
                     "default": 1200,
                     "description": "Inactivity timeout in seconds counted from the latest command/event start (default: 1200).",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": (
+                        "Calling Antigravity conversation ID (pass your Conversation ID from "
+                        "<user_information>) so the Codex Worker panel binds this task to its "
+                        "originating project and conversation."
+                    ),
+                },
+                "conversation_title": {
+                    "type": "string",
+                    "description": "Optional display title for the calling conversation (auto-resolved via ConversationService when omitted).",
                 },
             },
         },
@@ -1000,8 +1290,10 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "name": "wait_codex_task",
         "title": "Wait for Codex Worker",
         "description": (
-            "Wait for a run started by start_codex_task to complete and return its full "
-            "structured handoff result, changed_files, token usage, and log path."
+            "Wait for a run started by start_codex_task to complete (up to timeout seconds, "
+            "default 150s to stay safely under MCP client 180s call limits) and return its "
+            "structured handoff result, changed_files, token usage, and log path. If "
+            "wait_timed_out=true with status='running', call wait_codex_task again."
         ),
         "inputSchema": {
             "type": "object",
@@ -1011,8 +1303,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "run_id": {"type": "string", "description": "Run ID returned by start_codex_task."},
                 "timeout": {
                     "type": "integer",
-                    "default": 1200,
-                    "description": "Maximum seconds to wait for completion (default: 1200).",
+                    "default": 150,
+                    "description": "Maximum seconds to wait per call (default: 150; re-call if wait_timed_out=true).",
                 },
             },
         },
@@ -1031,7 +1323,11 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "run_id": {
                     "type": "string",
                     "description": "Optional run_id to focus initially.",
-                }
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional Antigravity conversation_id to focus its latest run and enable quick filtering.",
+                },
             },
         },
         "_meta": {
@@ -1178,7 +1474,19 @@ class McpServer:
                 result = {"tools": TOOLS_DEF}
             elif method == "tools/call":
                 name = str(params.get("name") or "")
-                arguments = params.get("arguments") or {}
+                arguments = dict(params.get("arguments") or {})
+                meta = params.get("_meta")
+                if isinstance(meta, dict) and not arguments.get("conversation_id"):
+                    for k in (
+                        "conversation_id",
+                        "conversationId",
+                        "com.google.antigravity/conversationId",
+                        "antigravity_conversation_id",
+                    ):
+                        v = meta.get(k)
+                        if isinstance(v, str) and v.strip():
+                            arguments["conversation_id"] = v.strip()
+                            break
                 result = self._call_tool(name, arguments)
             elif method == "resources/list":
                 result = {
@@ -1240,27 +1548,40 @@ class McpServer:
             run_id = str(args.get("run_id") or "").strip()
             if not run_id:
                 raise ValueError("'run_id' is required.")
-            timeout = int(args.get("timeout") or 1200)
+            timeout = int(args.get("timeout") or 150)
             summary = self.manager.wait_run(run_id, timeout=timeout)
+            still_running = bool(summary.get("wait_timed_out")) and summary.get("status") == "running"
             return {
                 "content": [
                     {"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}
                 ],
                 "structuredContent": summary,
-                "isError": not bool(summary.get("ok")),
+                "isError": (not bool(summary.get("ok"))) and (not still_running),
             }
 
         if name == "open_codex_panel":
-            runs = self.manager.list_runs(limit=25)
+            runs = self.manager.list_runs(limit=30)
             requested_id = args.get("run_id")
-            selected_run_id = (
-                str(requested_id)
-                if isinstance(requested_id, str) and requested_id
-                else (runs[0]["run_id"] if runs else None)
+            raw_conv_id = args.get("conversation_id")
+            active_conv_id = (
+                str(raw_conv_id).strip()
+                if isinstance(raw_conv_id, str) and raw_conv_id.strip()
+                else None
             )
+            if isinstance(requested_id, str) and requested_id:
+                selected_run_id = requested_id
+            elif active_conv_id:
+                conv_match = next(
+                    (r["run_id"] for r in runs if r.get("conversation_id") == active_conv_id),
+                    None,
+                )
+                selected_run_id = conv_match or (runs[0]["run_id"] if runs else None)
+            else:
+                selected_run_id = runs[0]["run_id"] if runs else None
             payload = {
                 "view": "panel",
                 "selected_run_id": selected_run_id,
+                "active_conversation_id": active_conv_id,
                 "runs": runs,
             }
             return {

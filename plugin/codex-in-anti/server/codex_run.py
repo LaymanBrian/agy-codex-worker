@@ -609,6 +609,125 @@ def get_shared_runs_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-in-anti" / "runs"
 
 
+def resolve_project_identity(
+    cwd: str | Path | None,
+    worktree: dict[str, Any] | None = None,
+    *,
+    allow_git: bool = True,
+) -> tuple[str | None, str | None]:
+    """Return (project_name, project_path) from worktree repo_root, git root, or cwd."""
+    base: Path | None = None
+    if isinstance(worktree, dict):
+        repo_root = worktree.get("repo_root")
+        if isinstance(repo_root, str) and repo_root.strip():
+            base = Path(repo_root.strip())
+    if base is None and cwd is not None:
+        raw = str(cwd).strip()
+        if raw:
+            base = Path(raw)
+    if base is None:
+        return None, None
+    try:
+        resolved = base.resolve() if base.exists() else base
+    except OSError:
+        resolved = base
+    if allow_git and resolved.is_dir() and is_git_repo(resolved):
+        try:
+            resolved = get_git_root(resolved)
+        except Exception:
+            pass
+    project_path = str(resolved)
+    project_name = resolved.name or project_path
+    return project_name, project_path
+
+
+def _call_antigravity_conversation_api(
+    method: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 2.0,
+) -> dict[str, Any] | None:
+    """Best-effort call to Antigravity's local ConversationService over Connect HTTP+JSON."""
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    if not csrf or not ls_addr:
+        return None
+    url = f"http://{ls_addr}/product.v1.ConversationService/{method}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def extract_conversation_info(conv: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a ConversationService Conversation object into compact metadata."""
+    cid = str(conv.get("id") or "").strip() or None
+    meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+    ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+    st = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+    raw_title = ann.get("title") or st.get("summary") or ""
+    title = str(raw_title).strip() or None
+    project_id = str(meta.get("projectId") or "").strip() or None
+    run_state = str(st.get("runState") or "").strip() or None
+    update_time = str(st.get("updateTime") or "").strip() or None
+    return {
+        "conversation_id": cid,
+        "conversation_title": title,
+        "project_id": project_id,
+        "run_state": run_state,
+        "update_time": update_time,
+    }
+
+
+def fetch_antigravity_conversation(
+    conversation_id: str,
+    *,
+    timeout: float = 2.0,
+) -> dict[str, Any] | None:
+    """Fetch a single Antigravity conversation's title and projectId via ConversationService."""
+    cid = conversation_id.strip()
+    if not cid:
+        return None
+    data = _call_antigravity_conversation_api(
+        "GetConversation", {"conversationId": cid}, timeout=timeout
+    )
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    return extract_conversation_info(data)
+
+
+def list_antigravity_conversations(
+    *,
+    page_size: int = 20,
+    timeout: float = 2.0,
+) -> list[dict[str, Any]]:
+    """List recent interactive Antigravity conversations via ConversationService."""
+    data = _call_antigravity_conversation_api(
+        "ListConversations",
+        {"pageSize": page_size, "includeArchived": False},
+        timeout=timeout,
+    )
+    if not isinstance(data, dict):
+        return []
+    raw_list = data.get("conversations")
+    if not isinstance(raw_list, list):
+        return []
+    return [extract_conversation_info(c) for c in raw_list if isinstance(c, dict)]
+
+
 class PanelStateSyncer:
     """Best-effort atomic sync of live CLI run progress into the MCP panel runs directory."""
 
@@ -626,6 +745,11 @@ class PanelStateSyncer:
             "ok": False,
             "status": "running",
             "cwd": meta.get("cwd"),
+            "project_name": meta.get("project_name"),
+            "project_path": meta.get("project_path"),
+            "project_id": meta.get("project_id"),
+            "conversation_id": meta.get("conversation_id"),
+            "conversation_title": meta.get("conversation_title"),
             "mode": meta.get("mode"),
             "config_mode": meta.get("config_mode"),
             "model": meta.get("model"),
@@ -2687,9 +2811,24 @@ def main() -> int:
         )
         panel_meta: dict[str, Any] | None = None
         if args.subcommand in ("exec", "resume", "fork") and not args.no_panel_sync:
+            project_name, project_path = resolve_project_identity(initial_cwd, worktree_info)
+            env_conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
+            env_proj_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip() or None
+            conv_title: str | None = None
+            if env_conv_id:
+                conv_info = fetch_antigravity_conversation(env_conv_id)
+                if conv_info:
+                    conv_title = conv_info.get("conversation_title")
+                    if not env_proj_id:
+                        env_proj_id = conv_info.get("project_id")
             panel_meta = {
                 "run_id": run_id,
                 "cwd": str(cwd),
+                "project_name": project_name,
+                "project_path": project_path,
+                "project_id": env_proj_id,
+                "conversation_id": env_conv_id,
+                "conversation_title": conv_title,
                 "mode": args.mode,
                 "config_mode": effective_config_mode,
                 "model": fallback_model,

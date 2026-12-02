@@ -58,8 +58,8 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 ```
 The output JSON includes `worktree.path`, `worktree.branch`, and `worktree.cleanup_command`. Review the diff on that branch before merging or cherry-picking.
 
-### 3. Multi-Turn Task (Persist Session & Resume)
-Start with `--persist` so `session_id` is saved:
+### 3. Multi-Turn Task on the Same Module (Persist Session & Resume)
+Start with `--persist` so `session_id` is saved (use `resume` ONLY for sequential follow-ups on the SAME task/module — never reuse one `session_id` across distinct tasks like frontend and backend):
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   -C "<workdir>" \
@@ -74,8 +74,9 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py resume \
   --prompt "<follow-up fix or refinement>"
 ```
 
-### 4. Fork Session for Parallel Fan-Out (`fork`)
-Branch a warmed-up persisted session (`<base_session_id>`) into independent parallel workers that share the cached codebase prefix without polluting each other's history (optionally pass `--worktree <name>` for Git branch isolation):
+### 4. Parallel Tasks (`exec` Cold vs. `fork` Fan-Out)
+- **Loosely coupled tasks (e.g., separate frontend & backend)**: launch independent `exec` runs directly (no shared `session_id` or `fork`), optionally with `--worktree` when touching overlapping files.
+- **Heavy shared foundation (shared schemas/APIs/monorepo conventions)**: first complete 1 read-only warmup `exec --persist` reading ONLY shared files to get `<base_session_id>`, then branch independent parallel workers via `fork` (optionally with `--worktree <name>`):
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py fork \
   -C "<workdir>" \

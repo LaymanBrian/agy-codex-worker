@@ -359,6 +359,12 @@ def install_plugin(
             dest_dir = target_skills_root / skill_dir.name
             shutil.copytree(skill_dir, dest_dir, dirs_exist_ok=True)
 
+    src_rules_root = src_plugin / "rules"
+    if src_rules_root.is_dir():
+        target_rules_root = target_plugin / "rules"
+        target_rules_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_rules_root, target_rules_root, dirs_exist_ok=True)
+
     dest_mcp_server = target_server / "mcp_server.py"
     dest_codex_run = target_server / "codex_run.py"
     shutil.copy2(src_plugin / "server" / "mcp_server.py", dest_mcp_server)
