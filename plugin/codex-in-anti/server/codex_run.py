@@ -196,7 +196,7 @@ def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.Complet
 
 
 def find_git_root_fast(path: Path) -> Path | None:
-    """Walk parent directories for `.git` without spawning a subprocess (~0.05ms)."""
+    """Walk parent directories for a Git marker without spawning a subprocess."""
     try:
         cur = path.resolve() if path.exists() else path
     except OSError:
@@ -204,11 +204,18 @@ def find_git_root_fast(path: Path) -> Path | None:
     if cur.is_file():
         cur = cur.parent
     for candidate in (cur, *cur.parents):
+        git_entry = candidate / ".git"
         try:
-            if (candidate / ".git").exists():
-                return candidate
+            if git_entry.is_dir():
+                if (git_entry / "HEAD").is_file():
+                    return candidate
+            elif git_entry.is_file():
+                with git_entry.open("rb", buffering=0) as git_file:
+                    header = git_file.read(512).decode("utf-8", errors="replace")
+                if header.startswith("gitdir:"):
+                    return candidate
         except OSError:
-            return None
+            continue
     return None
 
 

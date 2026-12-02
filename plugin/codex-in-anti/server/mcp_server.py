@@ -1678,11 +1678,10 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "fork_from_session_id": {
                     "type": "string",
                     "description": (
-                        "Completed read-only warmup session_id to fork into a new independent session "
-                        "(mutually exclusive with session_id). Use ONLY when 2+ parallel subtasks "
-                        "share a heavy common foundation (shared schemas/APIs/monorepo conventions); "
-                        "for loosely coupled tasks (e.g., separate frontend/backend), omit both to "
-                        "start clean independent sessions."
+                        "Completed, persisted read-only audit or warmup session_id to fork into a new "
+                        "independent session (mutually exclusive with session_id). Use when a write "
+                        "implementation (single or parallel) benefits from substantial codebase context "
+                        "already loaded; for loosely coupled tasks, omit both to start clean sessions."
                     ),
                 },
                 "timeout": {

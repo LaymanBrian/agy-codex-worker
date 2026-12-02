@@ -49,14 +49,23 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
 
 ## 2. Standard 4-Phase Workflow
 
+### Tiered Main Model Audit
+
+1. **Pre-execution.** Before finalizing a plan in Plan Mode or implementing after aligning non-trivial requirements, start and wait for a `mode: "read-only"`, `persist: true` audit. Trigger it for multi-file features, refactors, architecture/system changes, or correctness-critical work. Skip it for routine, small single-module tasks and dispatch normally. Give Codex the user requirements, acceptance criteria, and draft plan or proposed approach to check against the actual codebase.
+   - **Omissions.** Look for missed callers, edge cases, compatibility requirements, and tests.
+   - **Extraneous Design.** Flag scope creep and abstractions the requirements do not need.
+   - **False Assumptions.** Verify the paths, APIs, and current behavior the plan relies on.
+2. **Implementation handoff.** The Main Model uses Codex's feedback to revise the plan or implementation brief directly, then presents the final plan or proceeds with implementation without an extra user review round. Ask the user only if the audit surfaces a genuine requirement ambiguity or product trade-off. If the completed audit or warmup loaded substantial relevant context, pass its returned `session_id` as `fork_from_session_id` to one or more `mode: "write"` runs. Give each worker the corrected scope and acceptance criteria. Omit `session_id` when forking.
+3. **Post-implementation.** When warranted by complexity, correctness risk, or substantive Main Model conclusions or edits, start and wait for a fresh `mode: "read-only"` audit before sign-off. Omit both `session_id` and `fork_from_session_id` for independence. Give Codex the original user requirements and acceptance criteria and the checkout or diff range to review. Ask it to inspect `git diff` for missed requirements and extraneous changes, and resolve its findings before sign-off.
+
 ### Phase 1: Lightweight Plan & Partition (Main Model)
 1. **Zero duplicate reading.** Dispatch directly when the goal and target scope are clear. Skip source reads and searches done solely to brief Codex. Delegate any further codebase discovery to Codex.
 2. Default to one worker for the full engineering task. When partitioning adds value, tag each step as **`[Codex]`** (exploration, editing, offline tests, code review) or **`[Default Executor]`** (dispatch, host-only operations, or a genuinely tiny tweak).
 3. **Autonomous Dispatch Topology Decision (Cache-Optimal Routing)**: Choose the best execution shape automatically based on module boundaries and shared context (do not require the user to specify `resume`/`fork` manually):
    - **NEVER reuse the same `session_id` (`resume`) across two different tasks** (e.g., frontend vs backend — neither concurrently nor sequentially): concurrent `resume` is rejected server-side to prevent rollout collision, and sequential `resume` drags irrelevant history from task A into every turn of task B (bloating cached input tokens and triggering earlier compaction).
    - **2+ loosely coupled / distinct parallel `[Codex]` tasks** (e.g., separate frontend and backend directories where the interface contract fits concisely in each prompt): **default to parallel independent cold sessions** (omit both `session_id` and `fork_from_session_id`). Each worker loads only its own files and achieves 95%+ internal prompt cache hit across its own turns without paying for a warmup turn or dragging the other side's context.
-   - **2+ parallel `[Codex]` modules sharing a heavy common foundation** (e.g., large monorepo with complex shared schemas/OpenAPI/Protobuf/core types & conventions that ALL workers must read): run **1 short read-only warmup turn** (`mode: "read-only"`, `persist: true`, strictly instructing Codex to read ONLY shared contracts/types/conventions — NOT task-specific frontend/backend implementation files) → await `wait_codex_task` to capture `base_session_id` → launch parallel `start_codex_task(..., fork_from_session_id=base_session_id)` workers (each immediately branches into its own independent `session_id` on disk).
-   - **Single bounded task or tightly coupled sequential follow-ups on the SAME module**: run sequentially and reuse **that module's own** `session_id` (`resume`) across related turns (up to ~200K context).
+   - **2+ parallel `[Codex]` modules sharing a heavy common foundation** (e.g., complex shared schemas, APIs, types, or conventions): use a completed audit if it loaded the shared context. Otherwise run one short warmup (`mode: "read-only"`, `persist: true`) scoped to shared contracts, types, and conventions, then wait for its `session_id`. Pass that ID as `fork_from_session_id` to each `mode: "write"` worker so each branches into its own session.
+   - **Single bounded task or tightly coupled sequential follow-ups on the SAME module**: start implementation in a fresh session or fork from the audit as described above. Reuse the implementation worker's own `session_id` for related implementation turns (up to ~200K context).
 4. **Thin-Brief Rule.** Give each worker only the concise goal, path and scope constraints, and acceptance criteria, including required offline verification. Leave internal design and individual test cases to Codex.
 
 ### Phase 2: Dispatch Codex Workers
@@ -67,7 +76,7 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
      - `cwd`: Absolute workspace path.
      - `conversation_id`: Always pass your calling Antigravity `Conversation ID` from `<user_information>` so the Codex Worker panel binds the task to this exact project and conversation (even when multiple Antigravity conversations run concurrently).
      - Use `mode: "read-only"` for exploration, code review, or checks that need no writes, and `mode: "write"` when edits or workspace writes are needed.
-     - Optionally pass `conversation_title` for display, `worktree` for isolation, `persist` (defaults to `true`), `session_id` for same-module follow-ups, or `fork_from_session_id` for fan-out from a completed warmup. A resumed session cannot create a new worktree or fork. The worker inactivity timeout defaults to 1200s.
+     - Optionally pass `conversation_title` for display, `worktree` for isolation, `persist` (defaults to `true`), `session_id` for same-module follow-ups, or `fork_from_session_id` for implementation from a completed, persisted read-only audit or warmup. A resumed session cannot create a new worktree or fork. The worker inactivity timeout defaults to 1200s.
      - Omit `model` because server config controls it. Choose `effort` explicitly and pass only `"medium"` or `"high"`. Omit it only to intentionally use the configured default.
        - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
        - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
@@ -77,9 +86,9 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
      - For a **parallel batch**, start all independent workers first, then wait for each `run_id`.
      - The inline card shows live progress. Do not pair `update_focus` with either call.
 3. **Prompt cache & session reuse**:
-   - **Distinct tasks (e.g., frontend vs backend)**: keep separate sessions (omit both `session_id` and `fork_from_session_id` unless they share a genuinely heavy read-only foundation worth warming up). Never pass one task's `session_id` to a different task.
+   - **Distinct tasks (e.g., frontend vs backend)**: keep separate sessions. Omit both session parameters unless forking with substantial shared context. Never pass one task's `session_id` to a different task.
    - **Sequential iteration on the SAME module**: pass that worker's own previous `session_id` when continuing work on the same files/iteration (or recovering from a failure/timeout) while keeping `mode` and `cwd` consistent; if it ran in a `worktree`, pass that worktree path as `cwd` and omit `worktree`.
-   - **Parallel fan-out (`fork_from_session_id`)**: ONLY when multiple parallel modules share a heavy common foundation (schemas/APIs/monorepo conventions), run 1 completed read-only warmup turn (`mode: "read-only"`, `persist: true`, loading ONLY shared files) to obtain `base_session_id`, then launch parallel `start_codex_task(..., fork_from_session_id=base_session_id)` runs so each worker inherits the clean shared prefix without cross-polluting.
+   - **Implementation fork (`fork_from_session_id`)**: follow the audit handoff above when a completed, persisted read-only run loaded substantial context. Parallel workers can fork the same base when that context is relevant to each worker.
    - Reset to a fresh session (omit both `session_id` and `fork_from_session_id`) when switching to an unrelated task or after a session's context exceeds ~200K tokens.
 4. **Single-writer & Isolation rule**:
    - Serialize conflicting edits within a checkout. Avoid duplicating active work and preserve unrelated user changes.
