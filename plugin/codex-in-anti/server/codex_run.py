@@ -23,7 +23,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -194,6 +193,23 @@ def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.Complet
         errors="replace",
         timeout=timeout,
     )
+
+
+def find_git_root_fast(path: Path) -> Path | None:
+    """Walk parent directories for `.git` without spawning a subprocess (~0.05ms)."""
+    try:
+        cur = path.resolve() if path.exists() else path
+    except OSError:
+        cur = path
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        try:
+            if (candidate / ".git").exists():
+                return candidate
+        except OSError:
+            return None
+    return None
 
 
 def is_git_repo(path: Path) -> bool:
@@ -631,11 +647,10 @@ def resolve_project_identity(
         resolved = base.resolve() if base.exists() else base
     except OSError:
         resolved = base
-    if allow_git and resolved.is_dir() and is_git_repo(resolved):
-        try:
-            resolved = get_git_root(resolved)
-        except Exception:
-            pass
+    if allow_git and resolved.is_dir():
+        fast_root = find_git_root_fast(resolved)
+        if fast_root is not None:
+            resolved = fast_root
     project_path = str(resolved)
     project_name = resolved.name or project_path
     return project_name, project_path
@@ -734,6 +749,7 @@ class PanelStateSyncer:
     def __init__(self, runs_dir: Path, meta: dict[str, Any]) -> None:
         self.run_id = str(meta["run_id"])
         self.state_path = runs_dir / self.run_id / "state.json"
+        self.summary_path = runs_dir / self.run_id / "summary.json"
         self.cancel_marker = self.state_path.parent / ".cancelled"
         self.started_at = float(meta.get("started_at") or time.time())
         self.events: list[dict[str, Any]] = []
@@ -783,6 +799,7 @@ class PanelStateSyncer:
                 "events": self.events,
                 "seq": self.seq,
             }
+            atomic_write_json(self.summary_path, self.state, indent=None)
             atomic_write_json(self.state_path, payload, indent=None)
         except OSError:
             pass
@@ -887,7 +904,7 @@ def append_codex_flags(
     if allow_extra_dirs:
         for extra_dir in args.add_dir or []:
             cmd.extend(["--add-dir", str(Path(extra_dir).resolve())])
-    if check_git and not is_git_repo(cwd):
+    if check_git and find_git_root_fast(cwd) is None:
         cmd.append("--skip-git-repo-check")
     if allow_ephemeral and not args.persist:
         cmd.append("--ephemeral")
@@ -1416,7 +1433,11 @@ def collect_usage_stats(
             for child in runs_dir.iterdir():
                 if not child.is_dir():
                     continue
-                state_file = child / "state.json"
+                existing = by_run_id.get(child.name)
+                if existing is not None and existing.get("status") in ("done", "error", "cancelled"):
+                    continue
+                summary_file = child / "summary.json"
+                state_file = summary_file if summary_file.is_file() else (child / "state.json")
                 if not state_file.is_file():
                     continue
                 try:
@@ -2039,6 +2060,8 @@ def _download_github_archive(
 
 def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> tuple[Path, str | None]:
     """Safely extract a GitHub .tar.gz archive and return (source_root, pax_commit_sha)."""
+    import tarfile
+
     dest_resolved = dest_dir.resolve()
     pax_commit: str | None = None
     with tarfile.open(archive_path, "r:gz") as tf:

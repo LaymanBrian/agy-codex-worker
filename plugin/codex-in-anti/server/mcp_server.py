@@ -89,8 +89,12 @@ def _is_pid_alive(pid: int | None) -> bool:
         return False
 
 
+_APP_HTML_CACHE: tuple[str, int, int, str] | None = None
+
+
 def load_app_html() -> str:
-    """Load the single-file MCP App HTML bundle."""
+    """Load the single-file MCP App HTML bundle (cached by path, mtime_ns, and size)."""
+    global _APP_HTML_CACHE
     env_override = os.environ.get("CODEX_APP_HTML")
     candidates = [
         Path(env_override).expanduser() if env_override else None,
@@ -98,7 +102,17 @@ def load_app_html() -> str:
     ]
     for candidate in candidates:
         if candidate and candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
+            try:
+                st = candidate.stat()
+                key_path = str(candidate)
+                cached = _APP_HTML_CACHE
+                if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+                    return cached[3]
+                text = candidate.read_text(encoding="utf-8")
+                _APP_HTML_CACHE = (key_path, st.st_mtime_ns, st.st_size, text)
+                return text
+            except OSError:
+                continue
     return (
         "<!doctype html><html><body><p>Codex Worker UI asset missing "
         "(expected assets/app.html).</p></body></html>"
@@ -222,97 +236,230 @@ class RunManager:
         self._runs: dict[str, RunState] = {}
         self._reserved_sessions: dict[str, str] = {}
         self._conv_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._conv_refreshing: set[str] = set()
         self._project_id_map: dict[str, str] = {}
-        self._lock = threading.Lock()
+        self._summary_cache: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
+        self._codex_bin_cache: str | None = None
+        # Strict lock order: self._lock -> state.lock -> self._cache_lock (leaf)
+        self._lock = threading.RLock()
+        self._cache_lock = threading.Lock()
         self._update_lock = threading.Lock()
-        self._reconcile_orphaned_runs()
-        self._prune_old_runs()
-        self._seed_project_id_map()
+        self._init_runs_state()
 
-    def _reconcile_orphaned_runs(self) -> None:
-        """Mark leftover 'running' MCP runs from previous server instances as interrupted."""
+    def _get_codex_bin(self) -> str:
+        cached = self._codex_bin_cache
+        if cached and Path(cached).is_file():
+            return cached
+        resolved = codex_run.find_codex_bin()
+        self._codex_bin_cache = resolved
+        return resolved
+
+    def _summary_path(self, run_id: str) -> Path:
+        return self.runs_dir / run_id / "summary.json"
+
+    def _load_persisted_summary(self, run_id: str) -> dict[str, Any] | None:
+        """Load lightweight run summary (prefers ~1KB summary.json; cached by mtime/size)."""
+        summary_path = self._summary_path(run_id)
+        state_path = self._state_path(run_id)
+        target = summary_path if summary_path.is_file() else state_path
+        if not target.is_file():
+            return None
+        try:
+            st = target.stat()
+        except OSError:
+            return None
+        t_str = str(target)
+        with self._cache_lock:
+            cached = self._summary_cache.get(run_id)
+            if cached and cached[0] == t_str and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+                return dict(cached[3])
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        data.pop("events", None)
+        data.pop("seq", None)
+        data.setdefault("changed_files", [])
+        # Lazily backfill tiny summary.json for legacy runs so future startups skip huge state.json.
+        if target == state_path and not summary_path.is_file():
+            try:
+                codex_run.atomic_write_json(summary_path, data, indent=None)
+                st2 = summary_path.stat()
+                t_str, st = str(summary_path), st2
+            except OSError:
+                pass
+        with self._cache_lock:
+            self._summary_cache[run_id] = (t_str, st.st_mtime_ns, st.st_size, dict(data))
+        return data
+
+    def _init_runs_state(self, keep: int = MAX_PERSISTED_RUNS) -> None:
+        """Single-pass startup: reconcile orphaned runs, prune oldest dirs, and seed project map."""
         if not self.runs_dir.is_dir():
             return
         now = time.time()
         try:
-            for child in self.runs_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                state_file = child / "state.json"
-                if not state_file.is_file():
-                    continue
-                data = self._load_persisted_state(child.name)
-                if not isinstance(data, dict) or data.get("status") != "running":
-                    continue
-                source = str(data.get("source") or "mcp")
-                raw_pid = data.get("pid")
-                pid = raw_pid if isinstance(raw_pid, int) else None
-                if source == "cli" and _is_pid_alive(pid):
-                    continue
-                if source != "cli" and pid is not None and _is_pid_alive(pid):
-                    continue
-                started = data.get("started_at")
-                elapsed = data.get("elapsed_sec")
-                if isinstance(started, (int, float)) and isinstance(elapsed, (int, float)):
-                    finished = float(started) + max(0.0, float(elapsed))
-                    duration = round(max(0.0, float(elapsed)), 2)
-                else:
-                    finished = now
-                    duration = (
-                        round(max(0.0, now - float(started)), 2)
-                        if isinstance(started, (int, float))
-                        else 0.0
-                    )
-                data["status"] = "error"
-                data["ok"] = False
-                data["finished_at"] = finished
-                data["duration_sec"] = duration
-                data["elapsed_sec"] = duration
-                data["error"] = (
-                    "External CLI process exited unexpectedly."
-                    if source == "cli"
-                    else "MCP server restarted before this run completed."
-                )
-                try:
-                    codex_run.atomic_write_json(state_file, data)
-                except OSError:
-                    pass
+            dirs = sorted(
+                (p for p in self.runs_dir.iterdir() if p.is_dir()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
         except OSError:
-            pass
-
-    def _seed_project_id_map(self) -> None:
-        """Learn project_path -> Antigravity project_id mappings from recent persisted runs."""
-        if not self.runs_dir.is_dir():
             return
-        try:
-            for child in sorted(self.runs_dir.iterdir(), reverse=True)[:40]:
-                if not child.is_dir():
-                    continue
-                data = self._load_persisted_state(child.name)
-                if not isinstance(data, dict):
-                    continue
-                ppath = data.get("project_path") or data.get("cwd")
-                pid = data.get("project_id")
-                if isinstance(ppath, str) and ppath and isinstance(pid, str) and pid:
-                    self._project_id_map.setdefault(ppath, pid)
-        except OSError:
-            pass
 
-    def _get_cached_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        for idx, child in enumerate(dirs):
+            run_id = child.name
+            summary = self._load_persisted_summary(run_id)
+            if not isinstance(summary, dict):
+                if idx >= keep:
+                    shutil.rmtree(child, ignore_errors=True)
+                continue
+
+            if summary.get("status") == "running":
+                source = str(summary.get("source") or "mcp")
+                raw_pid = summary.get("pid")
+                pid = raw_pid if isinstance(raw_pid, int) else None
+                alive = _is_pid_alive(pid) if pid is not None else False
+                if not alive:
+                    started = summary.get("started_at")
+                    elapsed = summary.get("elapsed_sec")
+                    if isinstance(started, (int, float)) and isinstance(elapsed, (int, float)):
+                        finished = float(started) + max(0.0, float(elapsed))
+                        duration = round(max(0.0, float(elapsed)), 2)
+                    else:
+                        finished = now
+                        duration = (
+                            round(max(0.0, now - float(started)), 2)
+                            if isinstance(started, (int, float))
+                            else 0.0
+                        )
+                    err_msg = (
+                        "External CLI process exited unexpectedly."
+                        if source == "cli"
+                        else "MCP server restarted before this run completed."
+                    )
+                    summary["status"] = "error"
+                    summary["ok"] = False
+                    summary["finished_at"] = finished
+                    summary["duration_sec"] = duration
+                    summary["elapsed_sec"] = duration
+                    summary["error"] = err_msg
+                    full_state = self._load_persisted_state(run_id)
+                    if isinstance(full_state, dict):
+                        full_state.update(
+                            {
+                                "status": "error",
+                                "ok": False,
+                                "finished_at": finished,
+                                "duration_sec": duration,
+                                "elapsed_sec": duration,
+                                "error": err_msg,
+                            }
+                        )
+                        try:
+                            codex_run.atomic_write_json(self._state_path(run_id), full_state, indent=None)
+                        except OSError:
+                            pass
+                    try:
+                        codex_run.atomic_write_json(self._summary_path(run_id), summary, indent=None)
+                    except OSError:
+                        pass
+                    with self._cache_lock:
+                        self._summary_cache.pop(run_id, None)
+
+            if idx < 40:
+                ppath = summary.get("project_path") or summary.get("cwd")
+                pid = summary.get("project_id")
+                if isinstance(ppath, str) and ppath and isinstance(pid, str) and pid:
+                    with self._cache_lock:
+                        self._project_id_map.setdefault(ppath, pid)
+
+            if idx >= keep:
+                if summary.get("status") == "running" and _is_pid_alive(summary.get("pid")):
+                    continue
+                summary.setdefault("run_id", run_id)
+                codex_run.append_usage_ledger(
+                    self.data_dir,
+                    codex_run.build_usage_record(
+                        summary, source=str(summary.get("source") or "mcp")
+                    ),
+                )
+                shutil.rmtree(child, ignore_errors=True)
+                with self._cache_lock:
+                    self._summary_cache.pop(run_id, None)
+
+    def _get_cached_conversation(
+        self, conversation_id: str, *, allow_network: bool = True
+    ) -> dict[str, Any] | None:
         cid = conversation_id.strip()
         if not cid:
             return None
         now = time.time()
-        with self._lock:
+        with self._cache_lock:
             cached = self._conv_cache.get(cid)
             if cached and (now - cached[0]) < 60.0:
                 return dict(cached[1])
+            stale = dict(cached[1]) if cached else None
+        if not allow_network:
+            self._schedule_conversation_refresh(cid)
+            return stale
         info = codex_run.fetch_antigravity_conversation(cid)
         if info:
-            with self._lock:
+            with self._cache_lock:
                 self._conv_cache[cid] = (now, info)
             return dict(info)
-        return None
+        return stale
+
+    def _schedule_conversation_refresh(self, conversation_id: str) -> None:
+        cid = conversation_id.strip()
+        if not cid:
+            return
+        with self._cache_lock:
+            if cid in self._conv_refreshing:
+                return
+            self._conv_refreshing.add(cid)
+
+        def _bg() -> None:
+            try:
+                info = codex_run.fetch_antigravity_conversation(cid)
+                if info:
+                    with self._cache_lock:
+                        self._conv_cache[cid] = (time.time(), info)
+            finally:
+                with self._cache_lock:
+                    self._conv_refreshing.discard(cid)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _resolve_run_binding_async(
+        self,
+        state: RunState,
+        cwd: Path,
+        worktree: dict[str, str] | None,
+        *,
+        explicit_conv_id: str | None = None,
+        explicit_conv_title: str | None = None,
+    ) -> None:
+        """Resolve conversation title/projectId off the start_codex_task critical path."""
+        try:
+            binding = self._resolve_run_binding(
+                cwd,
+                worktree,
+                explicit_conv_id=explicit_conv_id,
+                explicit_conv_title=explicit_conv_title,
+            )
+            changed = False
+            with state.lock:
+                for field_name in ("project_id", "conversation_id", "conversation_title"):
+                    val = binding.get(field_name)
+                    if val and getattr(state, field_name) != val:
+                        setattr(state, field_name, val)
+                        changed = True
+                if changed:
+                    self._persist_state(state)
+        except Exception:
+            pass
 
     def _resolve_run_binding(
         self,
@@ -344,7 +491,7 @@ class RunManager:
             if len(running) == 1:
                 chosen = running[0]
             elif len(running) > 1 and project_path:
-                with self._lock:
+                with self._cache_lock:
                     known_pid = self._project_id_map.get(project_path)
                 if known_pid:
                     matched = [c for c in running if c.get("project_id") == known_pid]
@@ -355,11 +502,11 @@ class RunManager:
                 conv_title = conv_title or chosen.get("conversation_title")
                 project_id = chosen.get("project_id")
                 if conv_id:
-                    with self._lock:
+                    with self._cache_lock:
                         self._conv_cache[conv_id] = (time.time(), chosen)
 
         if project_path and project_id:
-            with self._lock:
+            with self._cache_lock:
                 self._project_id_map[project_path] = project_id
 
         return {
@@ -381,12 +528,12 @@ class RunManager:
                     st.session_id == session_id or st.resume_session_id == session_id
                 ):
                     return run_id
-        # Also check active external CLI runs persisted on disk.
+        # Also check active external CLI runs persisted on disk (using tiny summary.json).
         if self.runs_dir.is_dir():
             for child in self.runs_dir.iterdir():
                 if not child.is_dir() or child.name in self._runs:
                     continue
-                persisted = self._load_persisted_state(child.name)
+                persisted = self._load_persisted_summary(child.name)
                 if not isinstance(persisted, dict) or persisted.get("status") != "running":
                     continue
                 if persisted.get("session_id") != session_id:
@@ -400,9 +547,21 @@ class RunManager:
         return self.runs_dir / run_id / "state.json"
 
     def _persist_state(self, state: RunState) -> None:
-        payload = state.to_summary_dict()
-        payload["events"] = state.events
-        payload["seq"] = state.seq
+        summary = state.to_summary_dict()
+        summary_target = self._summary_path(state.run_id)
+        codex_run.atomic_write_json(summary_target, summary, indent=None)
+        try:
+            st = summary_target.stat()
+            with self._cache_lock:
+                self._summary_cache[state.run_id] = (
+                    str(summary_target),
+                    st.st_mtime_ns,
+                    st.st_size,
+                    dict(summary),
+                )
+        except OSError:
+            pass
+        payload = {**summary, "events": state.events, "seq": state.seq}
         target = self._state_path(state.run_id)
         codex_run.atomic_write_json(target, payload, indent=None)
 
@@ -423,7 +582,7 @@ class RunManager:
             for child in dirs[keep:]:
                 if child.name in active_ids:
                     continue
-                persisted = self._load_persisted_state(child.name)
+                persisted = self._load_persisted_summary(child.name)
                 if (
                     persisted is not None
                     and persisted.get("status") == "running"
@@ -439,6 +598,8 @@ class RunManager:
                         ),
                     )
                 shutil.rmtree(child, ignore_errors=True)
+                with self._cache_lock:
+                    self._summary_cache.pop(child.name, None)
         except Exception:
             pass
 
@@ -540,7 +701,7 @@ class RunManager:
             effective_config_mode = codex_run.resolve_config_mode(
                 requested_config_mode, no_worker_profile=False, quiet=True
             )
-            codex_bin = codex_run.find_codex_bin()
+            codex_bin = self._get_codex_bin()
             codex_home = codex_run.get_codex_home()
 
             cwd = initial_cwd
@@ -602,12 +763,21 @@ class RunManager:
                 )
             )
 
-            binding = self._resolve_run_binding(
-                initial_cwd,
-                worktree_info,
-                explicit_conv_id=explicit_conv_id,
-                explicit_conv_title=explicit_conv_title,
+            project_name, project_path = codex_run.resolve_project_identity(
+                initial_cwd, worktree_info
             )
+            cached_conv = (
+                self._get_cached_conversation(explicit_conv_id, allow_network=False)
+                if explicit_conv_id
+                else None
+            )
+            init_conv_title = explicit_conv_title or (
+                cached_conv.get("conversation_title") if cached_conv else None
+            )
+            init_project_id = cached_conv.get("project_id") if cached_conv else None
+            if not init_project_id and project_path:
+                with self._cache_lock:
+                    init_project_id = self._project_id_map.get(project_path)
 
             state = RunState(
                 run_id=run_id,
@@ -621,11 +791,11 @@ class RunManager:
                 resume_session_id=resume_sid_str,
                 fork_from_session_id=fork_sid_str,
                 worktree=worktree_info,
-                project_name=binding["project_name"],
-                project_path=binding["project_path"],
-                project_id=binding["project_id"],
-                conversation_id=binding["conversation_id"],
-                conversation_title=binding["conversation_title"],
+                project_name=project_name,
+                project_path=project_path,
+                project_id=init_project_id,
+                conversation_id=explicit_conv_id,
+                conversation_title=init_conv_title,
                 log_file=str(log_file),
                 output_file=str(output_file),
             )
@@ -643,6 +813,17 @@ class RunManager:
                 daemon=True,
             )
             thread.start()
+
+            if not (explicit_conv_id and init_conv_title and init_project_id):
+                threading.Thread(
+                    target=self._resolve_run_binding_async,
+                    args=(state, initial_cwd, worktree_info),
+                    kwargs={
+                        "explicit_conv_id": explicit_conv_id,
+                        "explicit_conv_title": explicit_conv_title,
+                    },
+                    daemon=True,
+                ).start()
         except Exception:
             with self._lock:
                 self._runs.pop(run_id, None)
@@ -937,8 +1118,10 @@ class RunManager:
                 self._append_event(state, {"kind": "error", "message": state.error})
             self._persist_state(state)
 
-    def _enrich_run_binding(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Backfill project_name/project_path and refresh missing conversation_title."""
+    def _enrich_run_binding(
+        self, data: dict[str, Any], *, allow_network: bool = False
+    ) -> dict[str, Any]:
+        """Backfill project_name/project_path and refresh conversation_title (non-blocking by default)."""
         if not data.get("project_name") or not data.get("project_path"):
             pname, ppath = codex_run.resolve_project_identity(
                 data.get("cwd"),
@@ -951,7 +1134,7 @@ class RunManager:
                 data["project_path"] = ppath
         cid = data.get("conversation_id")
         if isinstance(cid, str) and cid.strip():
-            info = self._get_cached_conversation(cid)
+            info = self._get_cached_conversation(cid, allow_network=allow_network)
             if info:
                 if info.get("conversation_title"):
                     data["conversation_title"] = info["conversation_title"]
@@ -1051,11 +1234,9 @@ class RunManager:
             for child in sorted(self.runs_dir.iterdir(), reverse=True):
                 if child.name in seen or not child.is_dir():
                     continue
-                persisted = self._load_persisted_state(child.name)
+                persisted = self._load_persisted_summary(child.name)
                 if persisted is not None:
                     persisted = self._normalize_persisted_state(persisted)
-                    persisted.pop("events", None)
-                    persisted.pop("seq", None)
                     seen[child.name] = persisted
                 if len(seen) >= limit * 2:
                     break
@@ -1578,12 +1759,22 @@ class McpServer:
                 selected_run_id = conv_match or (runs[0]["run_id"] if runs else None)
             else:
                 selected_run_id = runs[0]["run_id"] if runs else None
+            selected_run: dict[str, Any] | None = None
+            if selected_run_id:
+                try:
+                    cand = self.manager.get_run_events(selected_run_id, since_seq=0)
+                    if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= 450_000:
+                        selected_run = cand
+                except Exception:
+                    selected_run = None
             payload = {
                 "view": "panel",
                 "selected_run_id": selected_run_id,
                 "active_conversation_id": active_conv_id,
                 "runs": runs,
             }
+            if selected_run is not None:
+                payload["selected_run"] = selected_run
             return {
                 "content": [
                     {
