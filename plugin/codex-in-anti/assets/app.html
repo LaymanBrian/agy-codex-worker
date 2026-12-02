@@ -33,6 +33,7 @@
       --shadow: 0 1px 3px light-dark(rgb(29 39 57 / 0.07), rgb(0 0 0 / 0.2));
       --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
       --thumb: color-mix(in srgb, var(--muted) 32%, transparent);
+      --inline-block-padding: 4px;
     }
 
     * {
@@ -46,13 +47,15 @@
     ::-webkit-scrollbar-thumb { background: var(--thumb); border-radius: 999px; }
 
     html, body {
-      height: 100%;
       margin: 0;
       background: var(--surface);
       color: var(--ink);
       font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
       -webkit-font-smoothing: antialiased;
     }
+
+    html.is-panel, html.is-panel body { height: 100%; overflow: hidden; }
+    html:not(.is-panel) body { padding-block: var(--inline-block-padding); }
 
     button {
       font: inherit;
@@ -77,6 +80,8 @@
     .app.is-panel { height: 100vh; overflow: hidden; }
 
     .app.is-inline {
+      max-height: max(0px, calc(var(--inline-max-height, 800px) - 2 * var(--inline-block-padding)));
+      overflow: hidden;
       padding: 10px;
       border: 1px solid var(--border);
       border-radius: 11px;
@@ -452,6 +457,8 @@
     .update-commits code { flex: none; }
 
     .shell { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+    /* Keep the sections reachable when the host is shorter than their minimum heights. */
+    .app.is-inline .shell { overflow-y: auto; }
     .app.is-panel .shell { flex: 1 0 0; }
     .app.is-panel .shell:has(.timeline-wrap) { flex-basis: min(164px, 42vh); }
 
@@ -569,9 +576,11 @@
       overflow-wrap: anywhere;
     }
 
+    .app.is-inline .prompt-strip-text { max-height: min(112px, calc(var(--inline-max-height, 800px) * 0.18)); }
     .prompt-strip.expanded .prompt-strip-text { overflow: auto; }
 
     .timeline-wrap { position: relative; display: flex; flex-direction: column; min-height: 0; }
+    .app.is-inline .timeline-wrap { min-height: 56px; }
     .app.is-panel .timeline-wrap { flex: 1; min-height: 48px; }
     .timeline {
       display: flex;
@@ -701,6 +710,8 @@
     .jump-circle-btn:hover { border-color: var(--ring); background: var(--info-bg); color: var(--info); }
 
     .handoff { display: flex; flex: none; flex-direction: column; gap: 10px; }
+    .app.is-inline .handoff { flex-shrink: 1; min-height: 48px; overflow-y: auto; }
+    .app.is-inline .timeline-wrap + .handoff { max-height: calc(var(--inline-max-height, 800px) / 2); }
     .app.is-panel .handoff { flex-shrink: 1; max-height: min(220px, 25vh); overflow-y: auto; }
     .handoff > * { flex: none; }
     .handoff-label {
@@ -943,7 +954,79 @@ function $y(usage, tokensUsed) {
     : "";
   return `${fmtTok(usage.input_tokens)} in · ${fmtTok(usage.cached_input_tokens)} cached${hitRate} · ${fmtTok(usage.output_tokens)} out`;
 }
-function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}:${t.conversation_id||""}:${t.conversation_title||""}:${t.project_name||""}`).join("|")}function ky(e,t){if(e.startsWith("file://"))return e;let n=e;!e.startsWith("/")&&!/^[A-Za-z]:[\\/]/.test(e)&&(n=`${t.replace(/[\\/]+$/,"")}/${e.replace(/^[\\/]+/,"")}`);let o=n.replace(/\\/g,"/");return o.startsWith("/")?`file://${o}`:`file:///${o}`}function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl(){if(!(!lt||ll)){ll=!0;try{let t=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:lt,since_seq:ct}}))?.structuredContent;if(!t)return;let n=xe?.status,o=xe?.tokens_used??null,r=xe?.error??null,i=ct,a=xe?.result??null,s=Array.isArray(t.events)?t.events:[];xe=t,s.length>0&&nf(s),typeof t.latest_seq=="number"&&(ct=t.latest_seq);let u=s.length>0||t.status!==n||(t.tokens_used??null)!==o||(t.error??null)!==r||ct!==i||JSON.stringify(t.result??null)!==JSON.stringify(a);t.status!=="running"&&(Wo(),Ct==="panel"&&n==="running"&&vl()),u&&Ee()}catch{}finally{ll=!1}}}function af(){Wo(),!(!lt||!xe||xe.status!=="running")&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}async function vl(){try{let t=(await Re.callServerTool({name:"list_runs",arguments:{limit:30}}))?.structuredContent;if(Array.isArray(t?.runs)){let n=tf(t.runs);if(n===dl)return;dl=n,Or=t.runs,Ee()}}catch{}}async function sf(e){lt=e,Nr=[],Un=new Map,ut=new Set,Dn=new Map,ct=0;try{let n=(await Re.callServerTool({name:"get_run_events",arguments:{run_id:e,since_seq:0}}))?.structuredContent;n&&(of(n),Ee(),n.status==="running"?af():Wo())}catch{Ee()}}async function jy(e){let t=xe?.cwd||".",n=ky(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse status-running" aria-hidden="true"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
+function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}:${t.conversation_id||""}:${t.conversation_title||""}:${t.project_name||""}`).join("|")}function ky(e,t){if(e.startsWith("file://"))return e;let n=e;!e.startsWith("/")&&!/^[A-Za-z]:[\\/]/.test(e)&&(n=`${t.replace(/[\\/]+$/,"")}/${e.replace(/^[\\/]+/,"")}`);let o=n.replace(/\\/g,"/");return o.startsWith("/")?`file://${o}`:`file:///${o}`}function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl() {
+  if (!lt || ll) return;
+  const seq = sfSeq;
+  ll = true;
+  try {
+    const run = (await Re.callServerTool({
+      name: "get_run_events", arguments: {run_id: lt, since_seq: ct}
+    }))?.structuredContent;
+    if (!run || seq !== sfSeq) return;
+    const previous = xe;
+    const previousSeq = ct;
+    const events = Array.isArray(run.events) ? run.events : [];
+    xe = run;
+    if (events.length) nf(events);
+    if (typeof run.latest_seq === "number") ct = run.latest_seq;
+    if (run.status !== "running") {
+      Wo();
+      if (Ct === "panel" && previous?.status === "running") vl();
+    }
+    if (events.length || run.status !== previous?.status || ct !== previousSeq
+      || (run.tokens_used ?? null) !== (previous?.tokens_used ?? null)
+      || (run.error ?? null) !== (previous?.error ?? null)
+      || JSON.stringify(run.result ?? null) !== JSON.stringify(previous?.result ?? null)) Ee();
+  } catch {} finally {
+    ll = false;
+  }
+}
+function af(){Wo(),!(!lt||!xe||xe.status!=="running")&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}let vlInFlight = false;
+let sfSeq = 0;
+let sfInFlight = null;
+
+async function vl() {
+  if (vlInFlight) return;
+  vlInFlight = true;
+  const previousRuns = Or;
+  try {
+    const data = (await Re.callServerTool({
+      name: "list_runs", arguments: {limit: 30}
+    }))?.structuredContent;
+    if (Ct !== "panel" || Or !== previousRuns || !Array.isArray(data?.runs)) return;
+    const fingerprint = tf(data.runs);
+    if (fingerprint === dl) return;
+    dl = fingerprint;
+    Or = data.runs;
+    Ee();
+  } catch {} finally {
+    vlInFlight = false;
+  }
+}
+
+async function sf(runId) {
+  const seq = ++sfSeq;
+  Wo();
+  lt = runId;
+  xe = null;
+  Ee();
+  // Only the latest selection should start a request after the current one settles.
+  if (sfInFlight) await sfInFlight.catch(() => {});
+  if (seq !== sfSeq) return;
+  try {
+    sfInFlight = Re.callServerTool({
+      name: "get_run_events", arguments: {run_id: runId, since_seq: 0}
+    });
+    const run = (await sfInFlight)?.structuredContent;
+    if (seq !== sfSeq || !run) return;
+    of(run);
+    Ee();
+    if (run.status === "running") af();
+  } catch {} finally {
+    sfInFlight = null;
+  }
+}
+async function jy(e){let t=xe?.cwd||".",n=ky(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse status-running" aria-hidden="true"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
 
 ${o.output}`:`$ ${o.command}`,f=i?`<pre class="step-output">${ie(_)}</pre>`:"";return`<div class="step-item">
       <button class="${l}" data-toggle-cmd="${ie(r)}" aria-expanded="${i}" title="${ie(o.command)}">
@@ -1230,7 +1313,7 @@ function renderTimeline(run) {
   </div>`;
 }
 
-const scrollerSelectors = [".run-strip", ".usage-panel", ".heatmap-body", ".usage-table-wrap", ".update-panel", ".handoff", ".prompt-strip.expanded .prompt-strip-text"];
+const scrollerSelectors = [".run-strip", ".usage-panel", ".heatmap-body", ".usage-table-wrap", ".update-panel", ".app.is-inline .shell", ".handoff", ".prompt-strip.expanded .prompt-strip-text"];
 const focusAttributes = ["data-select-run", "data-filter-key", "data-toggle-group", "data-toggle-cmd", "data-open-file", "data-open-url", "data-usage-period", "data-hm-date"];
 
 function Ee(focused = document.activeElement) {
@@ -1259,6 +1342,7 @@ function Ee(focused = document.activeElement) {
   }
 
   const panel = Ct === "panel";
+  document.documentElement.classList.toggle("is-panel", panel);
   root.className = panel ? "app is-panel" : "app is-inline";
   root.innerHTML = `${panel ? renderPanelHeader() : ""}${xe
     ? `<div class="shell">${renderRunHeader(xe)}${renderPrompt(xe.prompt_preview)}${renderTimeline(xe)}${Oy(xe)}</div>`
@@ -1432,7 +1516,124 @@ function ef() {
   });
 }
 
-Re.ontoolinput=({arguments:e})=>{let t=e||{};typeof t.prompt=="string"&&(Ct="run",xe={run_id:"pending",status:"running",cwd:String(t.cwd||"."),mode:String(t.mode||"write"),config_mode:String(t.config_mode||"isolated"),model:typeof t.model=="string"?t.model:null,prompt_preview:t.prompt.slice(0,180),elapsed_sec:0},hl=Date.now(),Ee())};Re.ontoolresult=e=>{let t=e?.structuredContent||{};if(t.view==="panel"){Ct="panel",Or=Array.isArray(t.runs)?t.runs:[],dl=tf(Or),runFilter=typeof t.active_conversation_id=="string"&&t.active_conversation_id&&Or.some(r=>r.conversation_id===t.active_conversation_id)?`conv:${t.active_conversation_id}`:"all",Iy(),usageOpen&&fetchUsageStats(usagePeriod),!updateInfo&&!updateChecking&&window.setTimeout(()=>{!updateInfo&&!updateChecking&&fetchUpdateInfo(!1)},800);let vis=getFilteredRuns(Or),n=typeof t.selected_run_id=="string"&&t.selected_run_id?t.selected_run_id:vis[0]?.run_id||null;if(n&&t.selected_run&&t.selected_run.run_id===n){of(t.selected_run),Ee(),t.selected_run.status==="running"?af():Wo();return}n?sf(n):(xe=null,Ee());return}typeof t.run_id=="string"&&(Ct="run",gl(),of(t),Ee(),af())};Re.ontoolcancelled=()=>{Wo(),gl()};Re.onhostcontextchanged=e=>{e.theme&&cl(e.theme),e.styles?.variables&&ul(e.styles.variables)};async function Ny(){await Re.connect();let e=Re.getHostContext();e?.theme&&cl(e.theme),e?.styles?.variables&&ul(e.styles.variables)}Ny();
+let gotInitialResult = false;
+
+function scheduleUpdateCheck() {
+  if (!updateInfo && !updateChecking) {
+    window.setTimeout(() => {
+      if (!updateInfo && !updateChecking) fetchUpdateInfo(false);
+    }, 800);
+  }
+}
+
+Re.ontoolinput = ({arguments: args}) => {
+  gotInitialResult = true;
+  if (typeof args?.prompt !== "string") return;
+  ++sfSeq;
+  Wo();
+  gl();
+  Ct = "run";
+  lt = null;
+  xe = {
+    run_id: "pending",
+    status: "running",
+    cwd: String(args.cwd || "."),
+    mode: String(args.mode || "write"),
+    config_mode: String(args.config_mode || "isolated"),
+    model: typeof args.model === "string" ? args.model : null,
+    prompt_preview: args.prompt.slice(0, 180),
+    elapsed_sec: 0
+  };
+  hl = Date.now();
+  Ee();
+};
+
+Re.ontoolresult = result => {
+  gotInitialResult = true;
+  const data = result?.structuredContent || {};
+  if (data.view === "panel") {
+    ++sfSeq;
+    Wo();
+    Ct = "panel";
+    Or = Array.isArray(data.runs) ? data.runs : [];
+    dl = tf(Or);
+    const conversationId = data.active_conversation_id;
+    runFilter = typeof conversationId === "string" && conversationId
+      && Or.some(run => run.conversation_id === conversationId) ? `conv:${conversationId}` : "all";
+    Iy();
+    if (usageOpen) fetchUsageStats(usagePeriod);
+    scheduleUpdateCheck();
+
+    const runId = data.selected_run_id || getFilteredRuns(Or)[0]?.run_id;
+    if (runId && data.selected_run?.run_id === runId) {
+      of(data.selected_run);
+      Ee();
+      if (data.selected_run.status === "running") af();
+    } else if (runId) {
+      sf(runId);
+    } else {
+      lt = null;
+      xe = null;
+      Ee();
+    }
+  } else if (typeof data.run_id === "string") {
+    ++sfSeq;
+    Ct = "run";
+    gl();
+    of(data);
+    Ee();
+    af();
+  }
+};
+
+Re.ontoolcancelled = () => {
+  ++sfSeq;
+  Wo();
+  gl();
+};
+
+function applyInlineMaxHeight(hostContext) {
+  const maxHeight = hostContext?.containerDimensions?.maxHeight;
+  const height = Number.isFinite(maxHeight) && maxHeight > 0 ? Math.floor(Math.min(maxHeight, 800)) : 800;
+  document.documentElement.style.setProperty("--inline-max-height", `${height}px`);
+}
+
+Re.onhostcontextchanged = context => {
+  if (context.theme) cl(context.theme);
+  if (context.styles?.variables) ul(context.styles.variables);
+  applyInlineMaxHeight(Re.getHostContext());
+};
+
+async function Ny() {
+  try {
+    await Re.connect();
+    const context = Re.getHostContext();
+    if (context?.theme) cl(context.theme);
+    if (context?.styles?.variables) ul(context.styles.variables);
+    applyInlineMaxHeight(context);
+
+    window.setTimeout(async () => {
+      // Panel tool input alone may arrive without a corresponding result.
+      if (gotInitialResult && (Ct === "panel" || xe)) return;
+      Ct = "panel";
+      Ee();
+      const seq = sfSeq;
+      await vl();
+      if (Ct !== "panel" || seq !== sfSeq) return;
+      if (Or[0]?.run_id) sf(Or[0].run_id);
+      Iy();
+      scheduleUpdateCheck();
+    }, 450);
+  } catch (error) {
+    const root = document.getElementById("root");
+    if (root) {
+      const message = ie(String(error?.message || error));
+      root.innerHTML = `<div class="empty-hint" role="alert">Could not connect to Codex Worker MCP host. ${message}</div>`;
+    }
+  }
+}
+Ny();
+
 
 </script>
 </body>

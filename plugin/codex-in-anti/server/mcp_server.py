@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -32,6 +33,14 @@ SERVER_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SERVER_DIR.parent
 APP_URI = "ui://codex-in-anti/app.html"
 MAX_PERSISTED_RUNS = 100
+CONVERSATION_CACHE_TTL = 60.0
+MAX_RUN_LIST_BYTES = 29_000
+MAX_PANEL_PRELOAD_BYTES = 150_000
+MAX_RUN_EVENTS_BYTES = 750_000
+ALLOWED_EFFORTS = ("medium", "high")
+MAX_DIFF_LINES = 120
+MAX_DIFF_CHARS = 4500
+DIFF_TIMEOUT_SEC = 1.5
 
 
 def load_codex_run_module() -> Any:
@@ -87,6 +96,74 @@ def _is_pid_alive(pid: int | None) -> bool:
         return False
     except OSError:
         return False
+
+
+def _has_conversation_api_env() -> bool:
+    return bool(
+        os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        and os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    )
+
+
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8", errors="replace"))
+
+
+def _to_run_list_item(run: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "run_id", "source", "ok", "status", "cwd", "project_name", "project_path",
+        "project_id", "conversation_id", "conversation_title", "mode", "config_mode",
+        "model", "effort", "started_at", "finished_at", "elapsed_sec", "duration_sec",
+        "tokens_used",
+    )
+    return {key: run[key] for key in fields if key in run}
+
+
+def _limit_run_events(data: dict[str, Any], run_id: str) -> dict[str, Any]:
+    if _json_size(data) <= MAX_RUN_EVENTS_BYTES:
+        return data
+
+    summary = {**data, "events": []}
+    size = _json_size(summary)
+    if size > MAX_RUN_EVENTS_BYTES:
+        summary["result"] = "[Run result truncated]"
+        size = _json_size(summary)
+    if size > MAX_RUN_EVENTS_BYTES:
+        status = data.get("status")
+        summary = {
+            "run_id": run_id,
+            "status": status if status in ("running", "done", "error", "cancelled") else "error",
+            "cwd": ".",
+            "latest_seq": data["latest_seq"],
+            "events": [],
+        }
+        size = _json_size(summary)
+
+    events = list(data["events"])
+    # Allow two bytes per event for list separators, including the final entry.
+    event_sizes = [_json_size(event) + 2 for event in events]
+    total = size + sum(event_sizes)
+    for index, event in enumerate(events):
+        if total <= MAX_RUN_EVENTS_BYTES:
+            break
+        if event.get("output"):
+            truncated = {**event, "output": "[Output truncated]"}
+            truncated_size = _json_size(truncated) + 2
+            if truncated_size < event_sizes[index]:
+                total -= event_sizes[index] - truncated_size
+                events[index] = truncated
+                event_sizes[index] = truncated_size
+
+    if total > MAX_RUN_EVENTS_BYTES:
+        # Keep the newest events that fit when output truncation alone is insufficient.
+        kept = []
+        for event, event_size in zip(reversed(events), reversed(event_sizes)):
+            if size + event_size <= MAX_RUN_EVENTS_BYTES:
+                kept.append(event)
+                size += event_size
+        events = list(reversed(kept))
+    summary["events"] = events
+    return summary
 
 
 _APP_HTML_CACHE: tuple[str, int, int, str] | None = None
@@ -226,6 +303,113 @@ def _record_changed_files(state: RunState, paths: list[str]) -> None:
     codex_run.merge_unique_paths(state.changed_files, normalized)
 
 
+def _summarize_run_diff(summary: dict[str, Any]) -> str | None:
+    """Build a bounded working-tree diff for the completed handoff only."""
+    if summary.get("status") != "done" or summary.get("mode") != "write":
+        return None
+    changed_files = summary.get("changed_files")
+    cwd_value = summary.get("cwd")
+    if (
+        not isinstance(changed_files, list) or not changed_files
+        or not isinstance(cwd_value, str) or not cwd_value
+    ):
+        return None
+
+    deadline = time.monotonic() + DIFF_TIMEOUT_SEC
+    try:
+        cwd = Path(cwd_value).resolve()
+        root = codex_run.find_git_root_fast(cwd)
+        if root is None:
+            return None
+        paths: set[str] = set()
+        for name in changed_files:
+            if not isinstance(name, str) or not name:
+                continue
+            path = Path(os.path.abspath(cwd / name))
+            if (
+                path.is_relative_to(root) and path != root
+                and path.parent.resolve().is_relative_to(root)
+                and (path.is_symlink() or not path.is_dir())
+            ):
+                paths.add(path.relative_to(root).as_posix())
+        if not paths:
+            return None
+        path_args = ["--", *sorted(paths)]
+
+        def git(args: list[str]) -> tuple[int, str, bool]:
+            # Spool output so a large patch or a single long line stays out of memory.
+            with tempfile.TemporaryFile() as output:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired("git diff", DIFF_TIMEOUT_SEC)
+                rc = subprocess.run(
+                    ["git", "-C", str(root), "--literal-pathspecs", *args],
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    timeout=remaining,
+                    check=False,
+                ).returncode
+                output.seek(0)
+                limit = MAX_DIFF_CHARS * 4
+                raw = output.read(limit + 1)
+                return rc, raw[:limit].decode("utf-8", errors="replace"), len(raw) > limit
+
+        diff_args = [
+            "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+            "--stat=100,64,20", "--patch", "--unified=3",
+        ]
+        rc, tracked, clipped = git([*diff_args, "HEAD", *path_args])
+        if rc != 0:
+            # An unborn branch can be compared to the empty tree without writing it.
+            rc, empty_tree, _ = git(["hash-object", "-t", "tree", "/dev/null"])
+            if rc != 0 or not empty_tree.strip():
+                return None
+            rc, tracked, clipped = git([*diff_args, empty_tree.strip(), *path_args])
+        if rc != 0:
+            return None
+        stats: list[str] = []
+        patches: list[str] = []
+
+        def add_diff(output: str) -> None:
+            stat, marker, patch = output.partition("\ndiff --git ")
+            if stat.strip():
+                stats.append(stat.strip("\n"))
+            if marker:
+                patches.append((marker[1:] + patch).rstrip("\n"))
+
+        add_diff(tracked)
+        rc, untracked, names_clipped = git(["ls-files", "-z", "--others", *path_args])
+        new_paths = [name for name in untracked.split("\0")[:-1] if name in paths]
+        incomplete = rc != 0 or names_clipped or len(new_paths) > 20
+        for path in new_paths[:20]:
+            try:
+                rc, added, added_clipped = git([*diff_args, "--no-index", "--", "/dev/null", path])
+            except subprocess.TimeoutExpired:
+                incomplete = True
+                break
+            if rc == 1 and added:
+                add_diff(added)
+                clipped |= added_clipped
+            else:
+                incomplete = True
+
+        stat = "\n".join(stats)
+        patch = "\n".join(patches)
+        full = "\n\n".join(part for part in (stat, patch) if part)
+        if not full and not incomplete:
+            return None
+        if (
+            incomplete or clipped or len(full) > MAX_DIFF_CHARS
+            or len(full.splitlines()) > MAX_DIFF_LINES
+        ):
+            note = "[Diff truncated. Inspect changed_files for the full diff.]"
+            stat = stat[:MAX_DIFF_CHARS - len(note) - 2].rstrip()
+            return "\n\n".join(part for part in (stat, note) if part)
+        return full
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 class RunManager:
     """Thread-safe manager for live and persisted Codex runs."""
 
@@ -235,8 +419,10 @@ class RunManager:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunState] = {}
         self._reserved_sessions: dict[str, str] = {}
-        self._conv_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._conv_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
         self._conv_refreshing: set[str] = set()
+        self._shutting_down = threading.Event()
+        self._conversation_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="conversation")
         self._project_id_map: dict[str, str] = {}
         self._summary_cache: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
         self._codex_bin_cache: str | None = None
@@ -245,6 +431,11 @@ class RunManager:
         self._cache_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._init_runs_state()
+
+    def shutdown(self) -> None:
+        with self._cache_lock:
+            self._shutting_down.set()
+        self._conversation_pool.shutdown(wait=True, cancel_futures=True)
 
     def _get_codex_bin(self) -> str:
         cached = self._codex_bin_cache
@@ -392,45 +583,56 @@ class RunManager:
     def _get_cached_conversation(
         self, conversation_id: str, *, allow_network: bool = True
     ) -> dict[str, Any] | None:
+        if self._shutting_down.is_set() or not _has_conversation_api_env():
+            return None
         cid = conversation_id.strip()
         if not cid:
             return None
-        now = time.time()
         with self._cache_lock:
             cached = self._conv_cache.get(cid)
-            if cached and (now - cached[0]) < 60.0:
-                return dict(cached[1])
-            stale = dict(cached[1]) if cached else None
+            info = cached[1] if cached else None
+            stale = dict(info) if info is not None else None
+            if cached and time.monotonic() - cached[0] < CONVERSATION_CACHE_TTL:
+                return stale
         if not allow_network:
             self._schedule_conversation_refresh(cid)
             return stale
-        info = codex_run.fetch_antigravity_conversation(cid)
-        if info:
-            with self._cache_lock:
-                self._conv_cache[cid] = (now, info)
-            return dict(info)
-        return stale
+        info = self._fetch_and_cache_conversation(cid)
+        return dict(info) if info is not None else stale
+
+    def _fetch_and_cache_conversation(self, cid: str) -> dict[str, Any] | None:
+        if self._shutting_down.is_set():
+            return None
+        try:
+            info = codex_run.fetch_antigravity_conversation(cid)
+        except ValueError:
+            info = None
+        with self._cache_lock:
+            self._conv_cache[cid] = (time.monotonic(), info)
+        return info
 
     def _schedule_conversation_refresh(self, conversation_id: str) -> None:
+        if self._shutting_down.is_set() or not _has_conversation_api_env():
+            return
         cid = conversation_id.strip()
         if not cid:
             return
-        with self._cache_lock:
-            if cid in self._conv_refreshing:
-                return
-            self._conv_refreshing.add(cid)
 
         def _bg() -> None:
             try:
-                info = codex_run.fetch_antigravity_conversation(cid)
-                if info:
-                    with self._cache_lock:
-                        self._conv_cache[cid] = (time.time(), info)
+                self._fetch_and_cache_conversation(cid)
             finally:
                 with self._cache_lock:
                     self._conv_refreshing.discard(cid)
 
-        threading.Thread(target=_bg, daemon=True).start()
+        with self._cache_lock:
+            if self._shutting_down.is_set() or cid in self._conv_refreshing:
+                return
+            cached = self._conv_cache.get(cid)
+            if cached and time.monotonic() - cached[0] < CONVERSATION_CACHE_TTL:
+                return
+            self._conv_refreshing.add(cid)
+            self._conversation_pool.submit(_bg)
 
     def _resolve_run_binding_async(
         self,
@@ -484,7 +686,7 @@ class RunManager:
             if info:
                 conv_title = conv_title or info.get("conversation_title")
                 project_id = info.get("project_id")
-        else:
+        elif _has_conversation_api_env() and not self._shutting_down.is_set():
             convs = codex_run.list_antigravity_conversations(page_size=20)
             running = [c for c in convs if c.get("run_state") == "RUN_STATE_RUNNING"]
             chosen: dict[str, Any] | None = None
@@ -503,7 +705,7 @@ class RunManager:
                 project_id = chosen.get("project_id")
                 if conv_id:
                     with self._cache_lock:
-                        self._conv_cache[conv_id] = (time.time(), chosen)
+                        self._conv_cache[conv_id] = (time.monotonic(), chosen)
 
         if project_path and project_id:
             with self._cache_lock:
@@ -631,12 +833,9 @@ class RunManager:
         if requested_config_mode not in ("isolated", "profile", "inherit"):
             raise ValueError("'config_mode' must be 'isolated', 'profile', or 'inherit'.")
 
-        # Always follow ~/.codex/config.toml (with optional worker.config.toml override);
-        # ignore caller-passed model/effort so agents cannot accidentally downgrade or pin stale models.
-        _ = params.get("model")
-        _ = params.get("effort")
-        model_str = None
-        effort_str = None
+        # Model always comes from config. Only these effort overrides are supported.
+        effort = params.get("effort")
+        effort_str = effort if isinstance(effort, str) and effort in ALLOWED_EFFORTS else None
         persist = bool(params.get("persist", True))
         resume_sid = params.get("session_id")
         resume_sid_str = (
@@ -715,7 +914,7 @@ class RunManager:
                 cwd = Path(worktree_info["path"])
 
             ns = argparse.Namespace(
-                model=model_str,
+                model=None,
                 effort=effort_str,
                 search=False,
                 add_dir=[],
@@ -746,14 +945,7 @@ class RunManager:
             else:
                 cmd.append(prompt)
 
-            resolved_model = (
-                model_str
-                or (
-                    isolated_meta.get("model")
-                    if isinstance(isolated_meta.get("model"), str)
-                    else None
-                )
-            )
+            resolved_model = isolated_meta.get("model")
             resolved_effort = (
                 effort_str
                 or (
@@ -784,7 +976,7 @@ class RunManager:
                 cwd=str(cwd),
                 mode=mode,
                 config_mode=effective_config_mode,
-                model=resolved_model,
+                model=resolved_model if isinstance(resolved_model, str) else None,
                 effort=resolved_effort,
                 prompt=prompt,
                 persist=persist,
@@ -814,16 +1006,19 @@ class RunManager:
             )
             thread.start()
 
-            if not (explicit_conv_id and init_conv_title and init_project_id):
-                threading.Thread(
-                    target=self._resolve_run_binding_async,
-                    args=(state, initial_cwd, worktree_info),
-                    kwargs={
-                        "explicit_conv_id": explicit_conv_id,
-                        "explicit_conv_title": explicit_conv_title,
-                    },
-                    daemon=True,
-                ).start()
+            if _has_conversation_api_env() and not (
+                explicit_conv_id and init_conv_title and init_project_id
+            ):
+                with self._cache_lock:
+                    if not self._shutting_down.is_set():
+                        self._conversation_pool.submit(
+                            self._resolve_run_binding_async,
+                            state,
+                            initial_cwd,
+                            worktree_info,
+                            explicit_conv_id=explicit_conv_id,
+                            explicit_conv_title=explicit_conv_title,
+                        )
         except Exception:
             with self._lock:
                 self._runs.pop(run_id, None)
@@ -1242,7 +1437,15 @@ class RunManager:
                     break
 
         items = sorted(seen.values(), key=lambda r: float(r.get("started_at") or 0), reverse=True)
-        return items[:limit]
+        runs = []
+        size = 2
+        for data in items[:limit]:
+            item = _to_run_list_item(data)
+            item_size = _json_size(item) + 2
+            if size + item_size <= MAX_RUN_LIST_BYTES:
+                runs.append(item)
+                size += item_size
+        return runs
 
     def get_usage_stats(self, period: str = "all", model: str | None = None) -> dict[str, Any]:
         live_records: list[dict[str, Any]] = []
@@ -1306,7 +1509,7 @@ class RunManager:
                             pass
 
                     timer = threading.Timer(0.8, _delayed_reload)
-                    timer.daemon = True
+                    timer.daemon = False
                     timer.start()
                 else:
                     result["auto_reloading"] = False
@@ -1414,8 +1617,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 },
                 "effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh"],
-                    "description": "Ignored server-side; reasoning effort is read dynamically from ~/.codex/config.toml (or worker.config.toml).",
+                    "enum": list(ALLOWED_EFFORTS),
+                    "description": "Optional reasoning effort override. Omit to use the configured default.",
                 },
                 "worktree": {
                     "type": "string",
@@ -1473,7 +1676,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "description": (
             "Wait for a run started by start_codex_task to complete (up to timeout seconds, "
             "default 150s to stay safely under MCP client 180s call limits) and return its "
-            "structured handoff result, changed_files, token usage, and log path. If "
+            "handoff result, changed_files, and a scoped diff summary when available. If "
             "wait_timed_out=true with status='running', call wait_codex_task again."
         ),
         "inputSchema": {
@@ -1710,14 +1913,13 @@ class McpServer:
                 **summary,
             }
             fork_note = (
-                f", fork_from={state.fork_from_session_id}"
+                f" fork_from={state.fork_from_session_id!r}"
                 if state.fork_from_session_id
                 else ""
             )
             text = (
-                f"Started Codex task run_id={state.run_id} (mode={state.mode}, "
-                f"config_mode={state.config_mode}, cwd={state.cwd}{fork_note}). "
-                f"Call wait_codex_task(run_id={state.run_id!r}) next to await completion."
+                f"run_id={state.run_id} mode={state.mode} cwd={state.cwd!r}{fork_note}. "
+                f"Call wait_codex_task(run_id={state.run_id!r}) next."
             )
             return {
                 "content": [{"type": "text", "text": text}],
@@ -1731,10 +1933,23 @@ class McpServer:
                 raise ValueError("'run_id' is required.")
             timeout = int(args.get("timeout") or 150)
             summary = self.manager.wait_run(run_id, timeout=timeout)
+            diff_summary = _summarize_run_diff(summary)
+            if diff_summary:
+                summary = {**summary, "diff_summary": diff_summary}
+            handoff_keys = ("ok", "status", "run_id", "session_id", "changed_files", "result")
+            handoff = {key: summary.get(key) for key in handoff_keys}
+            for key in ("worktree", "diff_summary", "error"):
+                if summary.get(key):
+                    handoff[key] = summary.get(key)
             still_running = bool(summary.get("wait_timed_out")) and summary.get("status") == "running"
+            if still_running:
+                handoff.update(wait_timed_out=True, hint=summary.get("hint"))
             return {
                 "content": [
-                    {"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}
+                    {
+                        "type": "text",
+                        "text": json.dumps(handoff, ensure_ascii=False, separators=(",", ":")),
+                    }
                 ],
                 "structuredContent": summary,
                 "isError": (not bool(summary.get("ok"))) and (not still_running),
@@ -1763,7 +1978,7 @@ class McpServer:
             if selected_run_id:
                 try:
                     cand = self.manager.get_run_events(selected_run_id, since_seq=0)
-                    if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= 450_000:
+                    if _json_size(cand) <= MAX_PANEL_PRELOAD_BYTES:
                         selected_run = cand
                 except Exception:
                     selected_run = None
@@ -1809,7 +2024,7 @@ class McpServer:
         if name == "apply_codex_update":
             res = self.manager.apply_update()
             return {
-                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": "ok" if res.get("ok") else "Update failed."}],
                 "structuredContent": res,
                 "isError": False,
             }
@@ -1817,9 +2032,9 @@ class McpServer:
         if name == "get_run_events":
             run_id = str(args.get("run_id") or "").strip()
             since_seq = int(args.get("since_seq") or 0)
-            data = self.manager.get_run_events(run_id, since_seq=since_seq)
+            data = _limit_run_events(self.manager.get_run_events(run_id, since_seq), run_id)
             return {
-                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": f"{len(data['events'])} events"}],
                 "structuredContent": data,
                 "isError": False,
             }
@@ -1829,7 +2044,7 @@ class McpServer:
             runs = self.manager.list_runs(limit=limit)
             payload = {"runs": runs}
             return {
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": f"{len(runs)} runs"}],
                 "structuredContent": payload,
                 "isError": False,
             }
@@ -1838,7 +2053,7 @@ class McpServer:
             run_id = str(args.get("run_id") or "").strip()
             summary = self.manager.cancel_run(run_id)
             return {
-                "content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": "Run cancellation requested."}],
                 "structuredContent": summary,
                 "isError": False,
             }
@@ -1885,25 +2100,28 @@ def main() -> int:
             resp = McpServer._error(req_id, -32603, str(exc)) if req_id is not None else None
         _write_resp(resp)
 
-    with ThreadPoolExecutor(max_workers=32) as pool:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError as exc:
-                _write_resp(McpServer._error(None, -32700, f"Parse error: {exc}"))
-                continue
+    try:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    _write_resp(McpServer._error(None, -32700, f"Parse error: {exc}"))
+                    continue
 
-            if not isinstance(req, dict):
-                _write_resp(McpServer._error(None, -32600, "Invalid Request"))
-                continue
+                if not isinstance(req, dict):
+                    _write_resp(McpServer._error(None, -32600, "Invalid Request"))
+                    continue
 
-            if req.get("method") == "initialize":
-                _handle_and_reply(req)
-            else:
-                pool.submit(_handle_and_reply, req)
+                if req.get("method") == "initialize":
+                    _handle_and_reply(req)
+                else:
+                    pool.submit(_handle_and_reply, req)
+    finally:
+        manager.shutdown()
 
     return 0
 

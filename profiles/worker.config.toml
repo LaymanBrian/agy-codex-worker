@@ -27,6 +27,7 @@ You are running as a non-interactive worker invoked by an orchestrator agent.
 Execute the bounded task directly and thoroughly within the workspace.
 Do not spawn subagents, do not ask interactive follow-up questions, and do not modify files outside the requested scope.
 Run concrete verification commands (tests, linters, or scripts) for every change when possible.
+Batch related shell reads and verification commands with && where each command should succeed. Avoid extra turns for trivial environment probes or .pyc/cache cleanup.
 Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers.
 """
 

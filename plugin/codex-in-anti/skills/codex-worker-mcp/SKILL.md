@@ -3,23 +3,26 @@ name: codex-worker-mcp
 description: >-
   Delegate bounded coding, debugging, or refactoring tasks to OpenAI Codex CLI (GPT)
   using the Codex Worker MCP App so the user sees a live, collapsible Codex-native
-  process stream inline in Antigravity. Trigger when delegating work to Codex / GPT
-  and the `codex_worker` MCP tools (`start_codex_task`, `wait_codex_task`) are available.
+  process stream inline in Antigravity. Reference for `start_codex_task`,
+  `wait_codex_task`, and the Codex Worker panel.
 ---
 
 # Codex Worker MCP Orchestration
 
 Use the `codex_worker` MCP App tools when delegating bounded execution tasks to OpenAI Codex CLI (GPT) so the user gets a **live, collapsible Codex-style process viewer** directly in Antigravity.
 
+Main agents call `call_mcp_tool` directly using the inline Quick Schemas in `AGENTS.md`.
+
 ## Core Architecture & Responsibilities
 
 1. **Main agent owns orchestration, Code Review, and final verification**:
-   - Antigravity designs the task, inspects diffs, performs Code Review, and verifies tests/checks before reporting completion.
+   - **Thin-Brief Rule.** Give Codex only the goal, path and scope constraints, and acceptance criteria, including required offline verification. Leave internal design and individual test cases to Codex.
    - Codex CLI acts strictly as a whitelist-isolated, bounded execution worker.
 2. **Always pair `start_codex_task` + `wait_codex_task`**:
-   - First call `start_codex_task` with `prompt`, `cwd`, **`conversation_id`** (always pass your `Conversation ID` from `<user_information>` so the panel binds this run to the calling Antigravity project and conversation), and optional `mode` (`write` | `read-only`), `worktree` (mutually exclusive with `session_id`), `persist` (defaults to `true`), `session_id` (sequential `resume` ONLY for follow-up turns on the SAME task/module), or `fork_from_session_id` (branch a new independent session from a completed read-only warmup session; mutually exclusive with `session_id`). Note: `start_codex_task` reads `model` and `effort` dynamically from `~/.codex/config.toml` (with optional override in `worker.config.toml`) and uses an inactivity `timeout=1200s` (reset on every command/event), so omit `model` and `effort`.
+   - First call `start_codex_task` with `prompt`, `cwd`, **`conversation_id`** from `<user_information>`, and optional `mode` (`write` | `read-only`), `worktree`, `persist` (defaults to `true`), `session_id`, or `fork_from_session_id`. A resumed session cannot create a new worktree or fork. The worker inactivity timeout defaults to 1200s.
+   - Omit `model` because server config controls it. Omit `effort` by default to use `~/.codex/config.toml` or `worker.config.toml`. Set `"medium"` or `"high"` only when the task warrants an override. Other values fall back to config.
    - `start_codex_task` returns immediately (~50ms) with a `run_id` and mounts the live inline process viewer in the conversation.
-   - `wait_codex_task` defaults to `timeout=150s` per call (safely under Antigravity's 180s MCP tool-call limit). If it returns `wait_timed_out: true` while `status: "running"`, simply re-call `wait_codex_task(run_id=...)` until completion to receive the structured handoff JSON (`ok`, `status`, `session_id`, `fork_from_session_id`, `changed_files`, `result`, `usage`, `worktree`, `log_file`).
+   - `wait_codex_task` defaults to `timeout=150s` per call (under Antigravity's 180s MCP tool-call limit). Re-call it on `wait_timed_out: true` with `status: "running"`. The inline card shows live progress, so do not pair either call with `update_focus`.
    - For parallel batches (independent cold runs or `fork_from_session_id` fan-out), launch all `start_codex_task` calls first so they execute concurrently, then call `wait_codex_task(run_id=...)` for each `run_id`.
 3. **Cache-Optimal Session Dispatch (`cold` vs `resume` vs `fork`)**:
    - Every run persists its session by default (`persist: true`) and returns a `session_id`.
@@ -33,5 +36,5 @@ Use the `codex_worker` MCP App tools when delegating bounded execution tasks to 
    - Call `get_codex_usage` (`period`: `all` | `today` | `7d` | `30d`, optional `model`) when the user asks for total/today/per-model Codex token consumption (`input`, `cached`, `output`, `reasoning`) or cache hit rate.
    - Call `check_codex_update` (`force`: `true` | `false`) when the user asks whether a newer version of `codex-worker` is available on GitHub.
    - It also auto-discovers and live-tracks runs started externally via `codex_run.py` (showing a `CLI` badge), including stopping them if needed.
-5. **Never trust self-reported results blindly**:
-   - After `wait_codex_task` finishes, inspect `git diff` or read the changed files and verify critical tests yourself before reporting completion.
+5. **Review the handoff**.
+   - Inspect `diff_summary` and `result.verification` first. Run additional `git diff`, file reads, or host tests only when the diff is truncated or ambiguous (including a missing diff for reported changes), or host-only verification is needed.
