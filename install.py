@@ -403,7 +403,8 @@ def refresh_antigravity_mcp(server_name: str = "codex-in-anti_codex_worker") -> 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as resp:
             if 200 <= resp.status < 300:
                 print(
                     f"  -> Reloaded MCP server '{server_name}' via Antigravity Language Server."

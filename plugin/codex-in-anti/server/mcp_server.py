@@ -34,6 +34,7 @@ PLUGIN_ROOT = SERVER_DIR.parent
 APP_URI = "ui://codex-in-anti/app.html"
 MAX_PERSISTED_RUNS = 100
 CONVERSATION_CACHE_TTL = 60.0
+LOCAL_TITLE_MISS_TTL = 2.0
 MAX_RUN_LIST_BYTES = 29_000
 MAX_PANEL_PRELOAD_BYTES = 150_000
 MAX_RUN_EVENTS_BYTES = 750_000
@@ -415,11 +416,13 @@ class RunManager:
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
+        self._brain_dir = codex_run.resolve_antigravity_brain(data_dir)
         self.runs_dir = data_dir / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunState] = {}
         self._reserved_sessions: dict[str, str] = {}
         self._conv_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._local_title_cache: dict[str, tuple[float, str | None]] = {}
         self._conv_refreshing: set[str] = set()
         self._shutting_down = threading.Event()
         self._conversation_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="conversation")
@@ -580,6 +583,21 @@ class RunManager:
                 with self._cache_lock:
                     self._summary_cache.pop(run_id, None)
 
+    def _cache_local_title(self, cid: str, title: str | None) -> None:
+        ttl = CONVERSATION_CACHE_TTL if title else LOCAL_TITLE_MISS_TTL
+        with self._cache_lock:
+            self._local_title_cache[cid] = (time.monotonic() + ttl, title)
+
+    def _get_local_title(self, cid: str) -> str | None:
+        cid = cid.strip()
+        with self._cache_lock:
+            cached = self._local_title_cache.get(cid)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+        title = codex_run.read_antigravity_conversation_title(self._brain_dir, cid)
+        self._cache_local_title(cid, title)
+        return title
+
     def _get_cached_conversation(
         self, conversation_id: str, *, allow_network: bool = True
     ) -> dict[str, Any] | None:
@@ -706,6 +724,9 @@ class RunManager:
                 if conv_id:
                     with self._cache_lock:
                         self._conv_cache[conv_id] = (time.monotonic(), chosen)
+
+        if conv_id and not conv_title:
+            conv_title = self._get_local_title(conv_id)
 
         if project_path and project_id:
             with self._cache_lock:
@@ -958,14 +979,25 @@ class RunManager:
             project_name, project_path = codex_run.resolve_project_identity(
                 initial_cwd, worktree_info
             )
+            has_api_env = _has_conversation_api_env()
+            init_conv_id = explicit_conv_id
+            if not init_conv_id and not has_api_env:
+                local_match = codex_run.find_recent_antigravity_conversation(
+                    self._brain_dir, project_path, initial_cwd
+                )
+                if local_match:
+                    init_conv_id, local_title = local_match
+                    self._cache_local_title(init_conv_id, local_title)
             cached_conv = (
-                self._get_cached_conversation(explicit_conv_id, allow_network=False)
-                if explicit_conv_id
+                self._get_cached_conversation(init_conv_id, allow_network=False)
+                if init_conv_id and has_api_env
                 else None
             )
             init_conv_title = explicit_conv_title or (
                 cached_conv.get("conversation_title") if cached_conv else None
             )
+            if init_conv_id and not init_conv_title:
+                init_conv_title = self._get_local_title(init_conv_id)
             init_project_id = cached_conv.get("project_id") if cached_conv else None
             if not init_project_id and project_path:
                 with self._cache_lock:
@@ -986,7 +1018,7 @@ class RunManager:
                 project_name=project_name,
                 project_path=project_path,
                 project_id=init_project_id,
-                conversation_id=explicit_conv_id,
+                conversation_id=init_conv_id,
                 conversation_title=init_conv_title,
                 log_file=str(log_file),
                 output_file=str(output_file),
@@ -1006,7 +1038,7 @@ class RunManager:
             )
             thread.start()
 
-            if _has_conversation_api_env() and not (
+            if has_api_env and not (
                 explicit_conv_id and init_conv_title and init_project_id
             ):
                 with self._cache_lock:
@@ -1335,6 +1367,10 @@ class RunManager:
                     data["conversation_title"] = info["conversation_title"]
                 if info.get("project_id") and not data.get("project_id"):
                     data["project_id"] = info["project_id"]
+            if not data.get("conversation_title"):
+                title = self._get_local_title(cid)
+                if title:
+                    data["conversation_title"] = title
         return data
 
     def _normalize_persisted_state(self, data: dict[str, Any]) -> dict[str, Any]:

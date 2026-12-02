@@ -31,7 +31,7 @@ import urllib.request
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 try:
     import tomllib  # Python 3.11+
@@ -656,6 +656,110 @@ def resolve_project_identity(
     return project_name, project_path
 
 
+_TRANSCRIPT_PATH = Path(".system_generated") / "logs" / "transcript.jsonl"
+_TRANSCRIPT_HEADER_BYTES = 16 * 1024
+_CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+_WORKSPACE_LINE_RE = re.compile(
+    r"^[ \t]*(?:\[agy-fast startup snapshot\][ \t]*)?(?:workspace|cwd):[ \t]*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def resolve_antigravity_brain(data_dir: Path) -> Path:
+    """Locate the transcript store alongside plugin_data, or use the default store."""
+    override = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if data_dir.parent.name == "plugin_data":
+        sibling = data_dir.parent.parent / "brain"
+        if sibling.is_dir():
+            return sibling
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _transcript_header(path: Path) -> Iterator[dict[str, Any]]:
+    try:
+        with path.open("rb", buffering=0) as transcript:
+            header = transcript.read(_TRANSCRIPT_HEADER_BYTES)
+    except OSError:
+        return
+    for line in header.splitlines():
+        try:
+            step = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(step, dict):
+            yield step
+
+
+def _transcript_title(steps: Iterable[dict[str, Any]]) -> str | None:
+    for step in steps:
+        if step.get("type") == "USER_INPUT":
+            content = step.get("content")
+            if not isinstance(content, str):
+                return None
+            request = _USER_REQUEST_RE.search(content)
+            if request:
+                content = request.group(1)
+                lines = content.splitlines()
+                for index, line in enumerate(lines):
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("Attached context:"):
+                        content = "\n".join(lines[index:])
+                        break
+            title = " ".join(content.split())
+            if len(title) > 48:
+                return title[:47].rstrip() + "…"
+            return title or None
+    return None
+
+
+def read_antigravity_conversation_title(brain: Path, conversation_id: str) -> str | None:
+    """Read the first user request in a conversation's transcript header."""
+    if not _CONVERSATION_ID_RE.fullmatch(conversation_id):
+        return None
+    path = brain / conversation_id / _TRANSCRIPT_PATH
+    return _transcript_title(_transcript_header(path))
+
+
+def find_recent_antigravity_conversation(
+    brain: Path, project_path: str | None, cwd: Path
+) -> tuple[str, str | None] | None:
+    """Return the only recent transcript whose system context matches the workspace."""
+    workspace_paths = {cwd}
+    if project_path:
+        workspace_paths.add(Path(project_path))
+    paths = {os.path.normcase(str(path)) for path in workspace_paths}
+    uris = {path.as_uri() for path in workspace_paths if path.is_absolute()}
+    cutoff = time.time() - 120
+    match = None
+    try:
+        for folder in brain.iterdir():
+            if not _CONVERSATION_ID_RE.fullmatch(folder.name):
+                continue
+            transcript = folder / _TRANSCRIPT_PATH
+            try:
+                if transcript.stat().st_mtime < cutoff:
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            steps = list(_transcript_header(transcript))
+            for step in steps:
+                content = step.get("content")
+                if step.get("type") != "SYSTEM_MESSAGE" or not isinstance(content, str):
+                    continue
+                workspaces = (line.strip() for line in _WORKSPACE_LINE_RE.findall(content))
+                if any(os.path.normcase(path) in paths or path in uris for path in workspaces):
+                    if match is not None:
+                        return None
+                    match = (folder.name, _transcript_title(steps))
+                    break
+    except OSError:
+        return None
+    return match
+
+
 def _call_antigravity_conversation_api(
     method: str,
     payload: dict[str, Any],
@@ -680,7 +784,8 @@ def _call_antigravity_conversation_api(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data if isinstance(data, dict) else None
     except Exception:
