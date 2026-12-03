@@ -22,7 +22,7 @@ Use this skill when Antigravity acts as the **orchestrator, code reviewer, and f
    - Codex CLI acts strictly as an isolated, bounded execution worker (`exec` / `resume`), not as an autonomous reviewer replacing the main agent.
 3. **Always invoke the wrapper script when using CLI**: Use `~/.gemini/config/skills/codex-worker/scripts/codex_run.py` instead of raw `codex exec`. It automatically:
    - locates `codex` across macOS, Linux, and Windows (including non-login shells);
-   - runs in **`isolated` whitelist mode** by default (`--ignore-user-config`), preserving `$CODEX_HOME/auth.json` and extracting only `model`, `model_provider`, provider settings, reasoning effort, and proxy env settings—eliminating 100% of desktop plugins, MCPs, hooks, memories, and chronicle overhead;
+   - runs in **`isolated` whitelist mode** by default (`--ignore-user-config`), preserving `$CODEX_HOME/auth.json` and forwarding allowlisted model, provider, shell environment, and Windows sandbox settings. Workspace-write settings apply to write tasks;
    - streams live execution milestones (`session=...`, `run: ...`, `done (exit=...)`, `turn done (...)`) to `stderr` via `--json` while keeping `stdout` pure JSON;
    - enforces explicit sandbox boundaries (`workspace-write` or `read-only`) and adds `--skip-git-repo-check` outside Git repos;
    - enforces structured JSON delivery via `~/.gemini/config/skills/codex-worker/resources/handoff_schema.json`.
@@ -96,7 +96,7 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 - Switch config isolation mode: `--config-mode isolated|profile|inherit` (default: `isolated`)
 - Switch model: `-m <model_name>`
 - Adjust reasoning effort: `--effort low|medium|high|xhigh` (default inherited from `~/.codex/config.toml` / `worker.config.toml`)
-- Grant extra writable directory: `--add-dir <dir>`
+- Grant an extra writable directory for a write task: `--add-dir <dir>`. Resume requires a Codex CLI that accepts the option. On Windows, use native absolute paths for `-C` and `--add-dir`.
 - Suppress live stderr milestones: `--quiet`
 - Disable syncing CLI progress to the MCP panel: `--no-panel-sync`
 - Long prompt from file: `--prompt-file <path>`

@@ -545,6 +545,12 @@
 
     .meta-chip.is-cli { background: var(--surface-muted); font: 600 10px/1.65 var(--mono); }
     .meta-chip.is-tokens { font-variant-numeric: tabular-nums; }
+    .meta-chip.is-effort { background: var(--surface-muted); }
+    .meta-chip.is-effort-raised {
+      border-color: var(--info-border);
+      background: var(--info-bg);
+      color: var(--info);
+    }
 
     .run-origin {
       display: flex;
@@ -1001,7 +1007,26 @@ function $y(usage, tokensUsed) {
     : "";
   return `${fmtTok(usage.input_tokens)} in · ${fmtTok(usage.cached_input_tokens)} cached${hitRate} · ${fmtTok(usage.output_tokens)} out`;
 }
-function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}:${t.conversation_id||""}:${t.conversation_title||""}:${t.project_name||""}`).join("|")}function ky(e,t){if(e.startsWith("file://"))return e;let n=e;!e.startsWith("/")&&!/^[A-Za-z]:[\\/]/.test(e)&&(n=`${t.replace(/[\\/]+$/,"")}/${e.replace(/^[\\/]+/,"")}`);let o=n.replace(/\\/g,"/");return o.startsWith("/")?`file://${o}`:`file:///${o}`}function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl() {
+function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function ml(e){return ie(e).replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<strong>$1</strong>")}function tf(e){return e.map(t=>`${t.run_id}:${t.status}:${t.source||"mcp"}:${t.conversation_id||""}:${t.conversation_title||""}:${t.project_name||""}:${runEffort(t)}`).join("|")}
+function fileUri(path, cwd) {
+  if (/^file:\/\//i.test(path)) return path;
+  const separators = value => value.replace(/\\/g, "/");
+  const absolutePath = value => value.startsWith("/") || /^[A-Za-z]:\//.test(value);
+  const normalized = separators(path);
+  const base = separators(cwd).replace(/\/+$/, "");
+  const joined = absolutePath(normalized) ? normalized : base + "/" + normalized;
+  const fullPath = joined.replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\/(?=[A-Za-z]:\/)/, "");
+  const encodeParts = value => value.split("/").map(encodeURIComponent).join("/");
+  if (fullPath.startsWith("//")) {
+    const [host, ...parts] = fullPath.slice(2).split("/");
+    if (host) return "file://" + encodeURIComponent(host) + "/" + encodeParts(parts.join("/"));
+  }
+  if (/^[A-Za-z]:\//.test(fullPath)) {
+    return "file:///" + fullPath.slice(0, 2) + encodeParts(fullPath.slice(2));
+  }
+  return "file://" + (fullPath.startsWith("/") ? "" : "/") + encodeParts(fullPath);
+}
+function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl() {
   if (!lt || ll) return;
   const seq = sfSeq;
   ll = true;
@@ -1021,6 +1046,7 @@ function ie(e){return e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,
       if (Ct === "panel" && previous?.status === "running") vl();
     }
     if (events.length || run.status !== previous?.status || ct !== previousSeq
+      || runEffort(run) !== runEffort(previous)
       || (run.tokens_used ?? null) !== (previous?.tokens_used ?? null)
       || (run.error ?? null) !== (previous?.error ?? null)
       || JSON.stringify(run.result ?? null) !== JSON.stringify(previous?.result ?? null)) Ee();
@@ -1073,7 +1099,7 @@ async function sf(runId) {
     sfInFlight = null;
   }
 }
-async function jy(e){let t=xe?.cwd||".",n=ky(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse status-running" aria-hidden="true"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
+async function jy(e){let t=xe?.cwd||".",n=fileUri(e,t);try{await Re.request({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:n}},xy)}catch{}}function Ty(e){let t=e.toLowerCase();return t==="add"||t==="create"?'<span class="kind-add">+</span>':t==="delete"||t==="remove"?'<span class="kind-delete">-</span>':'<span class="kind-update">M</span>'}function Py(e,t,n){if(e.kind==="command"){let o=e,r=o.item_id||`cmd_${t}`,i=ut.has(r),a=o.status==="in_progress"||o.exit_code===null,s=typeof o.exit_code=="number"&&o.exit_code!==0,u=rf(o),l=`step-row${s?" is-failed":""}${a?" is-running":""}`,p=u.semantic==="read"?be.doc:u.semantic==="list"?be.folder:u.semantic==="search"?be.search:be.terminal,m=a?'<span class="dot pulse status-running" aria-hidden="true"></span>':"",y=`step-label${u.isProseLabel?" is-prose-label":""}`,_=o.output?`$ ${o.command}
 
 ${o.output}`:`$ ${o.command}`,f=i?`<pre class="step-output">${ie(_)}</pre>`:"";return`<div class="step-item">
       <button class="${l}" data-toggle-cmd="${ie(r)}" aria-expanded="${i}" title="${ie(o.command)}">
@@ -1164,6 +1190,10 @@ function getFilteredRuns(runs) {
   return runs;
 }
 
+function runEffort(run) {
+  return typeof run?.effort === "string" ? run.effort.trim() : "";
+}
+
 function formatRunTooltip(run) {
   const lines = [];
   const convLabel = runConvLabel(run);
@@ -1176,6 +1206,8 @@ function formatRunTooltip(run) {
     const ppath = run.project_path || run.cwd || "";
     lines.push(ppath && ppath !== proj ? `项目: ${proj} (${ppath})` : `项目: ${proj}`);
   }
+  const effort = runEffort(run);
+  if (effort) lines.push(`推理强度: ${effort}`);
   lines.push(`任务: ${run.run_id}`);
   return lines.join("\n");
 }
@@ -1341,13 +1373,18 @@ function renderRunHeader(run) {
     || `执行失败 (${time})`;
   const mode = [run.mode, run.config_mode].filter(Boolean).join(" / ");
   const worktree = run.worktree?.branch || run.worktree?.path;
+  const effort = runEffort(run);
+  const effortStyle = effort === "high" || effort === "xhigh" ? " is-effort-raised" : "";
   const chips = [
     [run.source === "cli" ? "CLI" : null, " is-cli"],
     [run.model, ""],
+    [effort, ` is-effort${effortStyle}`, "推理强度"],
     [mode, ""],
     [worktree, ""],
     [$y(run.usage, run.tokens_used), " is-tokens"]
-  ].filter(([value]) => value).map(([value, style]) => `<span class="meta-chip${style}">${ie(value)}</span>`).join("");
+  ].filter(([value]) => value).map(([value, style, title]) =>
+    `<span class="meta-chip${style}"${title ? ` title="${ie(title)}"` : ""}>${ie(value)}</span>`
+  ).join("");
   return `<div class="run-header">
     ${renderOriginBar(run)}
     <div class="trace-header">
@@ -1628,6 +1665,8 @@ function ef() {
 }
 
 let gotInitialResult = false;
+// Mirrors the start_codex_task override enum. Resolved runs can report other efforts.
+const taskEffortOverrides = new Set(["medium", "high"]);
 
 function scheduleUpdateCheck() {
   if (!updateInfo && !updateChecking) {
@@ -1652,6 +1691,7 @@ Re.ontoolinput = ({arguments: args}) => {
     mode: String(args.mode || "write"),
     config_mode: String(args.config_mode || "isolated"),
     model: typeof args.model === "string" ? args.model : null,
+    effort: taskEffortOverrides.has(args.effort) ? args.effort : null,
     prompt_preview: args.prompt.slice(0, 180),
     elapsed_sec: 0
   };

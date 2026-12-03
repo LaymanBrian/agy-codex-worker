@@ -15,8 +15,10 @@ Features:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -30,7 +32,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import date, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable, Iterator
 
 try:
@@ -45,13 +47,17 @@ DEFAULT_SCHEMA = (
     if (SKILL_DIR / "resources" / "handoff_schema.json").is_file()
     else SCRIPT_DIR / "handoff_schema.json"
 )
-DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "codex-worker-runs"
-DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "codex-worktrees"
 USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
 DEFAULT_UPDATE_REPO = "LaymanBrian/agy-codex-worker"
 DEFAULT_UPDATE_BRANCH = "main"
 UPDATE_CACHE_FILENAME = "update_check.json"
 UPDATE_CACHE_TTL_SEC = 6 * 3600
+WINDOWS_SANDBOX_FEATURES = (
+    "windows_sandbox",
+    "experimental_windows_sandbox",
+    "elevated_windows_sandbox",
+    "windows_sandbox_service",
+)
 
 SHELL_WRAPPER_RE = re.compile(
     r"^(?:/opt/homebrew/bin/bash|/bin/bash|/bin/zsh|/usr/bin/env\s+\w+|bash|zsh)\s+-(?:l?c)\s+(.*)$",
@@ -77,7 +83,38 @@ SENSITIVE_KEY_PATTERN = re.compile(
 
 def get_codex_home() -> Path:
     """Resolve CODEX_HOME dynamically from environment or `~/.codex`."""
-    return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+
+
+def temp_root(name: str) -> Path:
+    """Locate a writable system temp directory when an operation needs one."""
+    try:
+        return Path(tempfile.gettempdir()) / name
+    except OSError as exc:
+        raise OSError(
+            f"Cannot use a temporary directory for {name}. Check TEMP, TMP, or TMPDIR: {exc}"
+        ) from exc
+
+
+def resolve_directory(
+    raw_path: str, *, label: str, require_absolute: bool = False
+) -> Path:
+    """Validate user-supplied directories before resolving aliases or relative paths."""
+    if not raw_path.strip():
+        raise ValueError(f"{label} must be a non-empty directory path.")
+    expanded = os.path.expanduser(raw_path)
+    if os.name == "nt" and not PureWindowsPath(expanded).is_absolute():
+        raise ValueError(
+            f"{label} must use an absolute native Windows path. Got {raw_path!r}. "
+            r"Use C:\repo or \\server\share\repo. Convert Git Bash or WSL paths first."
+        )
+    path = Path(expanded)
+    if require_absolute and not path.is_absolute():
+        raise ValueError(f"{label} must be an absolute directory path. Got {raw_path!r}.")
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"{label} does not exist or is not a directory: {resolved}")
+    return resolved
 
 
 def _configure_utf8_stdio() -> None:
@@ -93,8 +130,10 @@ def _configure_utf8_stdio() -> None:
 def find_codex_bin() -> str:
     """Locate the `codex` CLI binary across macOS, Linux, and Windows."""
     env_bin = os.environ.get("CODEX_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return env_bin
+    if env_bin:
+        pinned = Path(env_bin).expanduser()
+        if pinned.is_file():
+            return str(pinned.absolute())
 
     candidates: list[str] = []
     for name in ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",):
@@ -128,6 +167,7 @@ def find_codex_bin() -> str:
                 str(Path.home() / ".local" / "bin" / "codex.cmd"),
             ]
         )
+        candidates.sort(key=lambda candidate: Path(candidate).suffix.lower() != ".exe")
     else:
         candidates.extend(
             [
@@ -139,10 +179,69 @@ def find_codex_bin() -> str:
 
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
-            return candidate
+            return str(Path(candidate).absolute())
 
     raise FileNotFoundError(
         "codex CLI not found. Checked CODEX_BIN, PATH, and standard OS install locations."
+    )
+
+
+def codex_command(codex_bin: str) -> list[str]:
+    """Resolve Windows batch shims to an argv prefix that bypasses cmd.exe."""
+    path = Path(codex_bin)
+    if os.name != "nt" or path.suffix.lower() not in {".cmd", ".bat"}:
+        return [codex_bin]
+
+    shim = path.absolute()
+    sibling_exe = shim.with_suffix(".exe")
+    if sibling_exe.is_file():
+        return [str(sibling_exe)]
+
+    npm_scope = shim.parent / "node_modules" / "@openai"
+    if shim.parent.name.lower() == ".bin":
+        npm_scope = shim.parent.parent / "@openai"
+    package = (npm_scope / "codex").resolve()
+    if package.is_dir():
+        machine = platform.machine().lower()
+        targets = {
+            "x86_64": ("x64",),
+            "amd64": ("x64",),
+            "arm64": ("arm64", "x64"),
+            "aarch64": ("arm64", "x64"),
+        }
+        triples = {"arm64": "aarch64-pc-windows-msvc", "x64": "x86_64-pc-windows-msvc"}
+        for arch in targets.get(machine, ()):
+            platform_package = f"codex-win32-{arch}"
+            for root in (
+                package / "node_modules" / "@openai" / platform_package,
+                npm_scope / platform_package,
+                package.parent / platform_package,
+                package,
+            ):
+                vendor = root / "vendor" / triples[arch]
+                for subdir in ("bin", "codex", ""):
+                    exe = vendor / subdir / "codex.exe"
+                    if exe.is_file():
+                        return [str(exe)]
+
+        launcher = package / "bin" / "codex.js"
+        if launcher.is_file():
+            node_on_path = shutil.which("node.exe")
+            node_candidates = [shim.parent / "node.exe"]
+            if installed_node := os.environ.get("CODEX_WORKER_NODE_EXE"):
+                node_candidates.append(Path(installed_node))
+            if node_on_path:
+                node_candidates.append(Path(node_on_path))
+            for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+                if prefix := os.environ.get(key):
+                    node_candidates.append(Path(prefix) / "nodejs" / "node.exe")
+            for node in node_candidates:
+                if node.suffix.lower() == ".exe" and node.is_file():
+                    return [str(node.absolute()), str(launcher)]
+
+    raise FileNotFoundError(
+        f"Could not unwrap the Windows Codex batch launcher {shim}. "
+        "Set CODEX_BIN to a native codex.exe, or install @openai/codex with Node.js."
     )
 
 
@@ -151,6 +250,8 @@ def build_exec_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    if env.get("CODEX_HOME"):
+        env["CODEX_HOME"] = str(get_codex_home())
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
     extra: list[str] = []
     codex_bin_env = env.get("CODEX_BIN")
@@ -251,8 +352,9 @@ def create_isolated_worktree(cwd: Path, name: str | None, run_id: str) -> dict[s
             f"Invalid worktree name {slug!r}. Use only letters, digits, '.', '_', or '-'."
         )
 
-    DEFAULT_WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
-    wt_path = DEFAULT_WORKTREE_ROOT / slug
+    worktree_root = temp_root("codex-worktrees")
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    wt_path = worktree_root / slug
     branch = f"codex/{slug}"
 
     if wt_path.exists():
@@ -425,19 +527,22 @@ def to_toml_key(key: str) -> str:
     """Format a TOML key safely for `-c dotted.path=value`."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return key
-    return json.dumps(key)
+    return to_toml_literal(key)
 
 
 def to_toml_literal(value: Any) -> str:
-    """Serialize a Python scalar or homogeneous scalar list into a valid TOML literal string."""
+    """Serialize TOML scalars, lists, and inline tables for CLI overrides."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
     if isinstance(value, list):
         return "[" + ", ".join(to_toml_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        fields = (f"{to_toml_key(key)}={to_toml_literal(val)}" for key, val in value.items())
+        return "{" + ", ".join(fields) + "}"
     raise TypeError(f"Unsupported TOML literal type: {type(value).__name__}")
 
 
@@ -453,7 +558,7 @@ def _flatten_toml_table(
     prefix: str,
     table: dict[str, Any],
     overrides: dict[str, Any],
-    recorded_keys: list[str],
+    recorded_keys: list[str] | None = None,
     rel_prefix: str = "",
 ) -> None:
     """Recursively flatten nested TOML tables into dotted overrides."""
@@ -464,13 +569,14 @@ def _flatten_toml_table(
             _flatten_toml_table(dotted, val, overrides, recorded_keys, rel_key)
         elif _is_toml_scalar_or_list(val):
             overrides[dotted] = val
-            if rel_key not in recorded_keys:
+            if recorded_keys is not None and rel_key not in recorded_keys:
                 recorded_keys.append(rel_key)
 
 
 def collect_isolated_overrides(
     codex_home: Path,
     *,
+    sandbox: str = "workspace-write",
     cli_model: str | None = None,
     cli_effort: str | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
@@ -511,11 +617,24 @@ def collect_isolated_overrides(
     if "developer_instructions" not in overrides:
         overrides["developer_instructions"] = DEFAULT_DEVELOPER_INSTRUCTIONS
 
-    # Forward shell_snapshot feature flag if configured to speed up shell commands
+    # Worker configuration takes precedence over the base configuration.
     for cfg in (base_cfg, worker_cfg):
         feats = cfg.get("features")
-        if isinstance(feats, dict) and isinstance(feats.get("shell_snapshot"), bool):
-            overrides["features.shell_snapshot"] = feats["shell_snapshot"]
+        if isinstance(feats, dict):
+            for key in ("shell_snapshot", *WINDOWS_SANDBOX_FEATURES):
+                if isinstance(feats.get(key), bool):
+                    overrides[f"features.{key}"] = feats[key]
+        windows = cfg.get("windows")
+        if isinstance(windows, dict):
+            _flatten_toml_table("windows", windows, overrides)
+        workspace_policy = cfg.get("sandbox_workspace_write")
+        if sandbox == "workspace-write" and isinstance(workspace_policy, dict):
+            roots = workspace_policy.get("writable_roots")
+            if isinstance(roots, list) and all(isinstance(path, str) for path in roots):
+                overrides["sandbox_workspace_write.writable_roots"] = roots
+            for key in ("network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"):
+                if isinstance(workspace_policy.get(key), bool):
+                    overrides[f"sandbox_workspace_write.{key}"] = workspace_policy[key]
 
     # Apply explicit CLI overrides for provider selection accuracy
     if cli_model:
@@ -537,8 +656,8 @@ def collect_isolated_overrides(
         ):
             _flatten_toml_table(p_prefix, worker_providers[active_provider], overrides, provider_keys)
 
-    # 5. Shell environment policy (inherit + proxy/env `set` scalars)
-    env_policy_keys: list[str] = []
+    # 5. Shell environment policy
+    env_overrides: dict[str, str] = {}
     for cfg in (base_cfg, worker_cfg):
         policy = cfg.get("shell_environment_policy")
         if not isinstance(policy, dict):
@@ -546,20 +665,28 @@ def collect_isolated_overrides(
         inherit = policy.get("inherit")
         if isinstance(inherit, str):
             overrides["shell_environment_policy.inherit"] = inherit
+        for key in ("exclude", "include_only"):
+            values = policy.get(key)
+            if isinstance(values, list) and all(isinstance(value, str) for value in values):
+                overrides[f"shell_environment_policy.{key}"] = values
+        ignore_defaults = policy.get("ignore_default_excludes")
+        if isinstance(ignore_defaults, bool):
+            overrides["shell_environment_policy.ignore_default_excludes"] = ignore_defaults
         env_set = policy.get("set")
         if isinstance(env_set, dict):
-            for e_key, e_val in env_set.items():
-                if isinstance(e_val, (str, bool, int, float)):
-                    overrides[f"shell_environment_policy.set.{to_toml_key(e_key)}"] = e_val
-                    if e_key not in env_policy_keys:
-                        env_policy_keys.append(e_key)
+            env_overrides.update(
+                (key, val) for key, val in env_set.items() if isinstance(val, str)
+            )
+    if env_overrides:
+        # Codex splits override keys on dots, even inside quoted TOML keys.
+        overrides["shell_environment_policy.set"] = env_overrides
 
     meta = {
         "model": overrides.get("model"),
         "model_reasoning_effort": overrides.get("model_reasoning_effort"),
         "model_provider": active_provider,
         "provider_keys": provider_keys,
-        "env_set_keys": env_policy_keys,
+        "env_set_keys": list(env_overrides),
         "whitelisted_keys": list(overrides.keys()),
     }
     return list(overrides.items()), meta
@@ -949,9 +1076,12 @@ def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
         tok = cmd[i]
         if tok == "-c" and i + 1 < last_idx:
             arg = cmd[i + 1]
-            key_part = arg.split("=", 1)[0].split(".")[-1].strip('"')
-            if SENSITIVE_KEY_PATTERN.search(key_part) and key_part != "tool_output_token_limit":
-                redacted.extend(["-c", f'{arg.split("=", 1)[0]}="<redacted>"'])
+            key = arg.split("=", 1)[0]
+            key_part = key.rsplit(".", 1)[-1].strip('"')
+            if key == "shell_environment_policy.set" or (
+                SENSITIVE_KEY_PATTERN.search(key_part) and key_part != "tool_output_token_limit"
+            ):
+                redacted.extend(["-c", f'{key}="<redacted>"'])
             else:
                 redacted.extend(["-c", arg])
             i += 2
@@ -961,6 +1091,27 @@ def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
     if has_prompt:
         redacted.append("<prompt>")
     return redacted
+
+
+def check_resume_add_dir(exec_command: tuple[str, ...], cwd: Path) -> None:
+    """Check the parent exec option in resume's actual argument order."""
+    try:
+        probe = subprocess.run(
+            [*exec_command, "--add-dir", str(cwd), "resume", "--help"],
+            cwd=str(cwd),
+            env=build_exec_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Could not check Codex resume support for --add-dir: {exc}") from exc
+    if probe.returncode != 0:
+        raise ValueError(
+            "This Codex CLI does not accept --add-dir with exec resume. "
+            "Upgrade Codex or start a new run with the extra directories."
+        )
 
 
 def append_codex_flags(
@@ -978,15 +1129,23 @@ def append_codex_flags(
     allow_search: bool,
     allow_json: bool,
     check_git: bool,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Append Codex CLI flags consistently across `exec`, `resume`, `fork`, and `review`."""
     isolated_meta: dict[str, Any] = {}
     worker_profile_path = codex_home / "worker.config.toml"
+    extra_dirs = getattr(args, "add_dir", None) or []
+    if extra_dirs:
+        if sandbox != "workspace-write" or not allow_extra_dirs:
+            raise ValueError("Extra writable directories require a workspace-write task.")
+        if resume:
+            check_resume_add_dir(tuple(cmd), cwd)
 
     if config_mode == "isolated":
         cmd.append("--ignore-user-config")
         overrides, isolated_meta = collect_isolated_overrides(
             codex_home,
+            sandbox=sandbox,
             cli_model=args.model,
             cli_effort=args.effort,
         )
@@ -1005,6 +1164,8 @@ def append_codex_flags(
         if args.effort:
             cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
 
+    if config_mode != "isolated":
+        cmd.extend(["-c", 'approval_policy="never"'])
     cmd.extend(["-s", sandbox])
     if allow_search and args.search:
         try:
@@ -1013,9 +1174,8 @@ def append_codex_flags(
         except ValueError:
             cmd.append("--search")
     cmd.extend(["-C", str(cwd)])
-    if allow_extra_dirs:
-        for extra_dir in args.add_dir or []:
-            cmd.extend(["--add-dir", str(Path(extra_dir).resolve())])
+    for extra_dir in extra_dirs:
+        cmd.extend(["--add-dir", str(extra_dir)])
     if check_git and find_git_root_fast(cwd) is None:
         cmd.append("--skip-git-repo-check")
     if allow_ephemeral and not args.persist:
@@ -1028,6 +1188,45 @@ def append_codex_flags(
     return isolated_meta
 
 
+def feed_codex_prompt(proc: subprocess.Popen[str], prompt: str) -> threading.Thread:
+    """Send the prompt without blocking the caller's stdout reader."""
+    stdin = proc.stdin
+    assert stdin is not None
+
+    def write_prompt() -> None:
+        try:
+            with stdin:
+                stdin.buffer.write(prompt.encode("utf-8"))
+        except OSError as exc:
+            # Windows can report EINVAL if the child closed its end of the pipe.
+            if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
+                raise
+
+    writer = threading.Thread(target=write_prompt, daemon=True)
+    writer.start()
+    return writer
+
+
+def windows_sandbox_guidance(codex_home: Path) -> str:
+    log_path = codex_home / ".sandbox" / "sandbox.log"
+    return (
+        f"Check the [windows] sandbox setting for CODEX_HOME={codex_home}. "
+        "Run codex doctor from the same Windows account and environment as Antigravity. "
+        f"Inspect {log_path} if present."
+    )
+
+
+def windows_write_diagnostic(log_text: str, *, sandbox: str) -> str | None:
+    if os.name == "nt" and sandbox == "workspace-write" and re.search(
+        r"access (?:is )?denied|permission denied|unauthorizedaccess|read.only file system"
+        r"|(?:os|win32) error 5\b|sandbox (?:setup|initialization) failed",
+        log_text,
+        re.IGNORECASE,
+    ):
+        return windows_sandbox_guidance(get_codex_home())
+    return None
+
+
 def run_codex(
     cmd: list[str],
     log_file: Path,
@@ -1038,6 +1237,8 @@ def run_codex(
     fallback_model: str | None = None,
     panel_meta: dict[str, Any] | None = None,
     cwd: Path | None = None,
+    stdin_prompt: str | None = None,
+    sandbox: str = "read-only",
 ) -> dict[str, object]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
     env = build_exec_env()
@@ -1061,12 +1262,14 @@ def run_codex(
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.PIPE if stdin_prompt is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        cwd=str(effective_cwd) if effective_cwd is not None else None,
         env=env,
         start_new_session=(os.name != "nt"),
     )
@@ -1109,6 +1312,7 @@ def run_codex(
         watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
         watchdog_thread.start()
 
+    prompt_writer = feed_codex_prompt(proc, stdin_prompt) if stdin_prompt is not None else None
     try:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
@@ -1274,8 +1478,12 @@ def run_codex(
             proc.wait()
     finally:
         stop_watchdog.set()
+        if proc.stdout is not None:
+            proc.stdout.close()
         if watchdog_thread is not None:
             watchdog_thread.join(timeout=2.0)
+        if prompt_writer is not None:
+            prompt_writer.join(timeout=2.0)
 
     if timed_out:
         log_lines.append(
@@ -1286,6 +1494,12 @@ def run_codex(
     duration_sec = round(time.monotonic() - start, 2)
     combined_log = "".join(log_lines)
     log_file.write_text(combined_log, encoding="utf-8")
+    diagnostic = windows_write_diagnostic(combined_log, sandbox=sandbox)
+    if diagnostic:
+        emit_progress(quiet, diagnostic)
+        if syncer is not None:
+            syncer.append_event({"kind": "log", "text": diagnostic})
+            syncer.state["diagnostic"] = diagnostic
 
     raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
     if not raw_output and last_agent_message:
@@ -1371,6 +1585,8 @@ def run_codex(
     }
     if saw_usage:
         summary["usage"] = usage_totals
+    if diagnostic:
+        summary["diagnostic"] = diagnostic
     return summary
 
 
@@ -2483,8 +2699,9 @@ def run_doctor() -> int:
     # 2. codex binary + version
     try:
         codex_bin = find_codex_bin()
+        command = codex_command(codex_bin)
         ver_proc = subprocess.run(
-            [codex_bin, "--version"],
+            [*command, "--version"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2498,6 +2715,7 @@ def run_doctor() -> int:
             "ok": codex_ok,
             "required": True,
             "path": codex_bin,
+            "command": command,
             "version": ver_str,
         }
     except Exception as exc:
@@ -2598,13 +2816,15 @@ def run_doctor() -> int:
         "recommended_config_mode": "isolated" if tomllib is not None else "profile",
         "checks": checks,
     }
+    if os.name == "nt":
+        report["windows_sandbox_guidance"] = windows_sandbox_guidance(codex_home)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if all_required_ok else 1
 
 
 def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "write") -> None:
     """Register CLI flags shared by `exec`, `resume`, `fork`, and `review`."""
-    parser.add_argument("-C", "--cwd", default=".", help="Working directory for Codex.")
+    parser.add_argument("-C", "--cwd", help="Working directory for Codex (default: current directory).")
     parser.add_argument(
         "--mode",
         choices=["write", "read-only"],
@@ -2628,7 +2848,7 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
         "--persist", action="store_true", help="Keep session on disk (disable --ephemeral)."
     )
     parser.add_argument(
-        "--add-dir", action="append", default=[], help="Extra writable directory (repeatable)."
+        "--add-dir", action="append", default=[], help="Extra directory for write tasks (repeatable)."
     )
     parser.add_argument(
         "--raw", action="store_true", help="Disable JSON output schema; return raw text."
@@ -2656,7 +2876,7 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
         help="Inactivity timeout in seconds counted from the latest command/event start (default: 1200).",
     )
     parser.add_argument(
-        "--log-dir", default=str(DEFAULT_LOG_ROOT), help="Directory for run logs and outputs."
+        "--log-dir", help="Directory for run logs and outputs (default: codex-worker-runs in system temp)."
     )
 
 
@@ -2802,11 +3022,15 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
-    codex_bin = find_codex_bin()
+    command = codex_command(find_codex_bin())
     codex_home = get_codex_home()
-    initial_cwd = Path(args.cwd).resolve()
+    initial_cwd = resolve_directory(
+        args.cwd if args.cwd is not None else str(Path.cwd()), label="Working directory"
+    )
+    args.add_dir = [resolve_directory(path, label="--add-dir") for path in args.add_dir]
     run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    run_dir = Path(args.log_dir) / run_id
+    log_root = Path(args.log_dir).expanduser() if args.log_dir else temp_root("codex-worker-runs")
+    run_dir = log_root.resolve() / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     log_file = run_dir / "codex.log"
     output_file = run_dir / (
@@ -2828,8 +3052,9 @@ def main() -> int:
             f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",
         )
 
-    cmd = [codex_bin, "exec"]
-    sandbox = "read-only" if args.mode == "read-only" else "workspace-write"
+    cmd = [*command, "exec"]
+    read_only = args.mode == "read-only" or args.subcommand == "review"
+    sandbox = "read-only" if read_only else "workspace-write"
     has_prompt = False
     prompt_text = ""
     isolated_meta: dict[str, Any] = {}
@@ -2866,10 +3091,11 @@ def main() -> int:
                 sandbox=sandbox,
                 allow_ephemeral=False,
                 allow_schema=True,
-                allow_extra_dirs=False,
+                allow_extra_dirs=True,
                 allow_search=False,
                 allow_json=True,
                 check_git=True,
+                resume=True,
             )
             cmd.append("resume")
             if args.last:
@@ -2910,7 +3136,7 @@ def main() -> int:
                 output_file,
                 config_mode=effective_config_mode,
                 codex_home=codex_home,
-                sandbox="read-only",
+                sandbox=sandbox,
                 allow_ephemeral=True,
                 allow_schema=False,
                 allow_extra_dirs=False,
@@ -2981,6 +3207,9 @@ def main() -> int:
         cleanup_isolated_worktree(worktree_info)
         raise
 
+    stdin_prompt = prompt_text if has_prompt and os.name == "nt" else None
+    if stdin_prompt is not None:
+        cmd[-1] = "-"
     summary = run_codex(
         cmd,
         log_file,
@@ -2990,6 +3219,8 @@ def main() -> int:
         fallback_model=fallback_model,
         panel_meta=panel_meta,
         cwd=cwd,
+        stdin_prompt=stdin_prompt,
+        sandbox=sandbox,
     )
     summary["config_mode"] = effective_config_mode
     if args.subcommand == "fork":

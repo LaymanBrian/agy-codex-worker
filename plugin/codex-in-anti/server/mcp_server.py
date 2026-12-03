@@ -139,6 +139,12 @@ def _limit_run_events(data: dict[str, Any], run_id: str) -> dict[str, Any]:
             "events": [],
         }
         size = _json_size(summary)
+        for key in ("effort", "model"):
+            if key in data:
+                field_size = _json_size({key: data[key]})
+                if size + field_size <= MAX_RUN_EVENTS_BYTES:
+                    summary[key] = data[key]
+                    size += field_size
 
     events = list(data["events"])
     # Allow two bytes per event for list separators, including the final entry.
@@ -245,6 +251,7 @@ class RunState:
     changed_files: list[str] = field(default_factory=list)
     result: Any = None
     error: str | None = None
+    diagnostic: str | None = None
     log_file: str = ""
     output_file: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -260,7 +267,7 @@ class RunState:
             if self.duration_sec is not None
             else round(max(0.0, time.time() - self.started_at), 2)
         )
-        return {
+        summary = {
             "run_id": self.run_id,
             "source": "mcp",
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
@@ -292,6 +299,9 @@ class RunState:
             "log_file": self.log_file,
             "output_file": self.output_file,
         }
+        if self.diagnostic:
+            summary["diagnostic"] = self.diagnostic
+        return summary
 
 
 def _record_changed_files(state: RunState, paths: list[str]) -> None:
@@ -415,6 +425,7 @@ class RunManager:
     """Thread-safe manager for live and persisted Codex runs."""
 
     def __init__(self, data_dir: Path) -> None:
+        data_dir = data_dir.resolve()
         self.data_dir = data_dir
         self._brain_dir = codex_run.resolve_antigravity_brain(data_dir)
         self.runs_dir = data_dir / "runs"
@@ -841,14 +852,25 @@ class RunManager:
         if not prompt:
             raise ValueError("'prompt' is required.")
 
-        raw_cwd = str(params.get("cwd") or ".").strip()
-        initial_cwd = Path(raw_cwd).expanduser().resolve()
-        if not initial_cwd.is_dir():
-            raise ValueError(f"Working directory does not exist: {initial_cwd}")
+        raw_cwd = params.get("cwd")
+        if not isinstance(raw_cwd, str):
+            raise ValueError("'cwd' must be a working directory path.")
+        initial_cwd = codex_run.resolve_directory(raw_cwd.strip(), label="Working directory")
 
         mode = str(params.get("mode") or "write")
         if mode not in ("write", "read-only"):
             raise ValueError("'mode' must be 'write' or 'read-only'.")
+        raw_extra_dirs = params.get("add_dir", [])
+        if not isinstance(raw_extra_dirs, list) or not all(
+            isinstance(path, str) for path in raw_extra_dirs
+        ):
+            raise ValueError("'add_dir' must be an array of absolute directory paths.")
+        if raw_extra_dirs and mode != "write":
+            raise ValueError("'add_dir' requires mode='write'.")
+        extra_dirs = [
+            codex_run.resolve_directory(path, label="add_dir", require_absolute=True)
+            for path in raw_extra_dirs
+        ]
 
         requested_config_mode = str(params.get("config_mode") or "isolated")
         if requested_config_mode not in ("isolated", "profile", "inherit"):
@@ -938,11 +960,11 @@ class RunManager:
                 model=None,
                 effort=effort_str,
                 search=False,
-                add_dir=[],
+                add_dir=extra_dirs,
                 persist=persist,
                 raw=False,
             )
-            cmd = [codex_bin, "exec"]
+            cmd = [*codex_run.codex_command(codex_bin), "exec"]
             sandbox = "read-only" if mode == "read-only" else "workspace-write"
             isolated_meta = codex_run.append_codex_flags(
                 cmd,
@@ -958,13 +980,15 @@ class RunManager:
                 allow_search=False,
                 allow_json=True,
                 check_git=True,
+                resume=resume_sid_str is not None,
             )
+            prompt_arg = "-" if os.name == "nt" else prompt
             if resume_sid_str:
-                cmd.extend(["resume", resume_sid_str, prompt])
+                cmd.extend(["resume", resume_sid_str, prompt_arg])
             elif fork_sid_str:
-                cmd.extend(["fork", fork_sid_str, prompt])
+                cmd.extend(["fork", fork_sid_str, prompt_arg])
             else:
-                cmd.append(prompt)
+                cmd.append(prompt_arg)
 
             resolved_model = isolated_meta.get("model")
             resolved_effort = (
@@ -1077,6 +1101,8 @@ class RunManager:
         timeout: int,
     ) -> None:
         env = codex_run.build_exec_env()
+        stdin_prompt = state.prompt if os.name == "nt" else None
+        sandbox = "workspace-write" if state.mode == "write" else "read-only"
         timed_out = False
         log_lines: list[str] = []
 
@@ -1092,13 +1118,14 @@ class RunManager:
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                cwd=state.cwd,
                 env=env,
                 start_new_session=(os.name != "nt"),
             )
@@ -1106,6 +1133,7 @@ class RunManager:
             with state.lock:
                 state.status = "error"
                 state.error = f"Failed to launch codex CLI: {exc}"
+                state.diagnostic = codex_run.windows_write_diagnostic(str(exc), sandbox=sandbox)
                 state.finished_at = time.time()
                 state.duration_sec = round(state.finished_at - state.started_at, 2)
                 state.exit_code = 1
@@ -1159,6 +1187,9 @@ class RunManager:
             watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
             watchdog_thread.start()
 
+        prompt_writer = (
+            codex_run.feed_codex_prompt(proc, stdin_prompt) if stdin_prompt is not None else None
+        )
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -1197,11 +1228,16 @@ class RunManager:
                 self._append_event(state, {"kind": "error", "message": str(exc)})
         finally:
             stop_watchdog.set()
+            if proc.stdout is not None:
+                proc.stdout.close()
             if watchdog_thread is not None:
                 watchdog_thread.join(timeout=2.0)
+            if prompt_writer is not None:
+                prompt_writer.join(timeout=2.0)
 
         combined_log = "".join(log_lines)
         log_file.write_text(combined_log, encoding="utf-8")
+        diagnostic = codex_run.windows_write_diagnostic(combined_log, sandbox=sandbox)
 
         raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
         if not raw_output and state.last_agent_message:
@@ -1215,6 +1251,9 @@ class RunManager:
             state.duration_sec = round(state.finished_at - state.started_at, 2)
             state.exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
             state.result = parsed_result
+            if diagnostic:
+                state.diagnostic = diagnostic
+                self._append_event(state, {"kind": "log", "text": diagnostic})
             if isinstance(parsed_result, dict) and isinstance(parsed_result.get("changed_files"), list):
                 _record_changed_files(
                     state,
@@ -1641,6 +1680,11 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "default": "write",
                     "description": "Sandbox policy: workspace-write or read-only.",
                 },
+                "add_dir": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Additional absolute writable directories for write tasks.",
+                },
                 "config_mode": {
                     "type": "string",
                     "enum": ["isolated", "profile", "inherit"],
@@ -1973,7 +2017,7 @@ class McpServer:
                 summary = {**summary, "diff_summary": diff_summary}
             handoff_keys = ("ok", "status", "run_id", "session_id", "changed_files", "result")
             handoff = {key: summary.get(key) for key in handoff_keys}
-            for key in ("worktree", "diff_summary", "error"):
+            for key in ("worktree", "diff_summary", "error", "diagnostic"):
                 if summary.get(key):
                     handoff[key] = summary.get(key)
             still_running = bool(summary.get("wait_timed_out")) and summary.get("status") == "running"

@@ -36,6 +36,12 @@ python3 install.py
 python3 ~/.gemini/config/plugins/codex-in-anti/server/codex_run.py doctor
 ```
 
+Windows 上可用 `py -3 install.py` 安装。若 Antigravity 中能读但不能写，确认任务使用 `mode: "write"`，
+`cwd` 使用 `C:\repo` 或 `\\server\share\repo` 这样的 Windows 绝对路径。需要写入其他目录时，
+传入 `add_dir`（独立 CLI 使用 `--add-dir`）。从与 Antigravity 相同的 Windows 用户和环境运行
+`codex doctor`，检查该 `CODEX_HOME` 下的 `[windows]` 沙箱配置及 `.sandbox/sandbox.log`（如果存在）。
+如使用自定义 Codex 目录，安装时用 `--codex-home` 将同一目录写入 MCP 启动配置。
+
 ## 使用指导
 
 ### 1. 在 Antigravity 中使用（推荐）

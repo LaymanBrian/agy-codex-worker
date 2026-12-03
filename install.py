@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -92,18 +93,18 @@ def _configure_utf8_stdio() -> None:
 
 def detect_codex_bin(fallback_bin: str | None = None) -> str | None:
     """Locate the `codex` executable from CODEX_BIN, PATH, or standard install dirs."""
-    for candidate_env in (os.environ.get("CODEX_BIN"), fallback_bin):
-        if candidate_env and Path(candidate_env).is_file():
-            return os.path.abspath(os.path.expanduser(candidate_env))
+    pinned = os.environ.get("CODEX_BIN")
+    if pinned and Path(pinned).expanduser().is_file():
+        return str(Path(pinned).expanduser().absolute())
 
+    candidates = [Path(fallback_bin).expanduser()] if fallback_bin else []
     names = ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",)
     for name in names:
         found = shutil.which(name)
         if found:
-            return os.path.abspath(found)
+            candidates.append(Path(found))
 
     if os.name == "nt":
-        candidates: list[Path] = []
         appdata = os.environ.get("APPDATA")
         localappdata = os.environ.get("LOCALAPPDATA")
         userprofile = os.environ.get("USERPROFILE")
@@ -119,17 +120,16 @@ def detect_codex_bin(fallback_bin: str | None = None) -> str | None:
                 ]
             )
         candidates.extend([Path.home() / ".local" / "bin" / "codex.exe", Path.home() / ".local" / "bin" / "codex.cmd"])
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
+        candidates.sort(key=lambda path: path.suffix.lower() != ".exe")
     else:
-        for candidate in (
+        candidates.extend((
             Path("/opt/homebrew/bin/codex"),
             Path("/usr/local/bin/codex"),
             Path.home() / ".local" / "bin" / "codex",
-        ):
-            if candidate.is_file():
-                return str(candidate)
+        ))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate.absolute())
     return None
 
 
@@ -152,6 +152,8 @@ def build_mcp_config(
     codex_bin: str | None,
     *,
     existing_env: dict[str, str] | None = None,
+    codex_home: Path | None = None,
+    node_exe: str | None = None,
 ) -> dict:
     """Populate MCP server command and environment for non-login Antigravity launches."""
     cfg = json.loads(json.dumps(template_cfg))
@@ -166,6 +168,10 @@ def build_mcp_config(
     # Force UTF-8 across all platforms (crucial on Windows CP936/GBK default code pages).
     env_block["PYTHONUTF8"] = "1"
     env_block["PYTHONIOENCODING"] = "utf-8"
+    if codex_home is not None:
+        env_block["CODEX_HOME"] = str(codex_home)
+    elif existing_env and existing_env.get("CODEX_HOME"):
+        env_block["CODEX_HOME"] = existing_env["CODEX_HOME"]
 
     effective_codex_bin = codex_bin
     if not effective_codex_bin and existing_env:
@@ -176,6 +182,9 @@ def build_mcp_config(
     if os.name == "nt":
         if effective_codex_bin:
             env_block["CODEX_BIN"] = effective_codex_bin
+        installed_node = node_exe or (existing_env or {}).get("CODEX_WORKER_NODE_EXE")
+        if installed_node:
+            env_block["CODEX_WORKER_NODE_EXE"] = installed_node
     else:
         py_bin_dir = str(Path(sys.executable).resolve().parent) if sys.executable else None
         codex_bin_dir = str(Path(effective_codex_bin).parent) if effective_codex_bin else None
@@ -325,6 +334,7 @@ def install_plugin(
     plugins_dir: Path,
     *,
     skills_dir: Path | None = None,
+    codex_home: Path | None = None,
 ) -> Path:
     src_plugin = repo_root / "plugin" / "codex-in-anti"
     target_plugin = plugins_dir / "codex-in-anti"
@@ -342,7 +352,20 @@ def install_plugin(
     template_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
     existing_env = _load_existing_mcp_env(target_plugin / "mcp_config.json")
     codex_bin = detect_codex_bin(fallback_bin=existing_env.get("CODEX_BIN"))
-    mcp_cfg = build_mcp_config(template_cfg, codex_bin, existing_env=existing_env)
+    node_exe = None
+    if os.name == "nt" and codex_bin and Path(codex_bin).suffix.lower() in {".cmd", ".bat"}:
+        resolve_command = runpy.run_path(str(src_plugin / "server" / "codex_run.py"))["codex_command"]
+        try:
+            launcher = resolve_command(codex_bin)
+        except FileNotFoundError:
+            # Keep the shim pin so doctor can diagnose it and retry after repair.
+            launcher = []
+        if len(launcher) == 2:
+            node_exe = launcher[0]
+    # Keep the shim pin stable across npm upgrades. The GUI may need the installer's Node path.
+    mcp_cfg = build_mcp_config(
+        template_cfg, codex_bin, existing_env=existing_env, codex_home=codex_home, node_exe=node_exe
+    )
     (target_plugin / "mcp_config.json").write_text(
         json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -436,13 +459,14 @@ def main() -> int:
         or os.environ.get("ANTIGRAVITY_PLUGINS_DIR")
         or (Path.home() / ".gemini" / "config" / "plugins")
     ).expanduser()
-    codex_home = Path(
-        args.codex_home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
-    ).expanduser()
-
     install_both = not args.skill_only and not args.plugin_only
     do_skill = install_both or args.skill_only
     do_plugin = install_both or args.plugin_only
+    configured_home = args.codex_home or os.environ.get("CODEX_HOME")
+    if not configured_home and do_plugin:
+        existing_env = _load_existing_mcp_env(plugins_dir / "codex-in-anti" / "mcp_config.json")
+        configured_home = existing_env.get("CODEX_HOME")
+    codex_home = Path(configured_home or Path.home() / ".codex").expanduser().resolve()
 
     doctor_script: Path | None = None
     step = 1
@@ -460,7 +484,10 @@ def main() -> int:
             f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugins_dir / 'codex-in-anti'}"
         )
         plugin_codex_run = install_plugin(
-            repo_root, plugins_dir, skills_dir=skills_dir if do_skill else None
+            repo_root,
+            plugins_dir,
+            skills_dir=skills_dir if do_skill else None,
+            codex_home=codex_home if configured_home else None,
         )
         if not args.skip_reload:
             refresh_antigravity_mcp()

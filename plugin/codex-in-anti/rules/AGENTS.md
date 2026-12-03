@@ -21,7 +21,7 @@ When `codex-in-anti_codex_worker` is available, delegate engineering to Codex un
 
 Call `call_mcp_tool` directly with `ServerName: "codex-in-anti_codex_worker"`. Never pre-read `codex-worker-mcp/SKILL.md` or `mcp/codex-in-anti_codex_worker/*.json`. Read `codex-orchestrator/SKILL.md` only for multi-worker orchestration.
 
-- `start_codex_task` takes `{ prompt, cwd, conversation_id, conversation_title?, mode?: "write"|"read-only", worktree?, persist?: boolean, session_id?, fork_from_session_id?, effort?: "medium"|"high" }`.
+- `start_codex_task` takes `{ prompt, cwd, conversation_id, conversation_title?, mode?: "write"|"read-only", add_dir?, worktree?, persist?: boolean, session_id?, fork_from_session_id?, effort?: "medium"|"high" }`.
   - Use an absolute `cwd` and pass the actual `conversation_id` from `<user_information>`. The title is optional. Omit `model` because server config controls it.
   - Use `mode: "read-only"` for work requiring no writes and `mode: "write"` for workspace writes.
   - Pass `effort: "medium"` for routine work and `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification. Omit `effort` only to use the configured default.

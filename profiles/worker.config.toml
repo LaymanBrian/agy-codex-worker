@@ -3,8 +3,8 @@
 #
 # How `codex_run.py` uses this file:
 # - `--config-mode isolated` (default on Python 3.11+): passes `--ignore-user-config` to Codex CLI
-#   and whitelist-extracts ONLY `model`, `model_provider`, `model_reasoning_effort`, `personality`,
-#   `tool_output_token_limit`, `developer_instructions`, plus provider/proxy settings from `config.toml`.
+#   and forwards allowlisted model, provider, worker, and shell environment settings.
+#   It also forwards Windows sandbox settings and, for write tasks, workspace-write policy.
 #   Desktop plugins, MCP servers, hooks, memories, and chronicle are completely ignored.
 # - `--config-mode profile` (fallback on Python 3.10): passes `-p worker` layered on top of
 #   `~/.codex/config.toml` and relies on the explicit disable blocks below.
