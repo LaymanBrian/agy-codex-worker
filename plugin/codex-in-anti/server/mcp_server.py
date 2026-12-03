@@ -238,16 +238,11 @@ class RunState:
     duration_sec: float | None = None
     exit_code: int | None = None
     session_id: str | None = None
-    tokens_used: int | None = None
-    usage: dict[str, int] = field(
-        default_factory=lambda: {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "reasoning_output_tokens": 0,
-        }
-    )
-    saw_usage: bool = False
+    codex_home: str | None = None
+    ephemeral: bool = False
+    usage_baseline: dict[str, int] | None = None
+    usage_stream: Any = field(default_factory=codex_run.UsageStream)
+    usage_result: dict[str, Any] = field(default_factory=dict)
     changed_files: list[str] = field(default_factory=list)
     result: Any = None
     error: str | None = None
@@ -289,9 +284,15 @@ class RunState:
             "duration_sec": self.duration_sec,
             "exit_code": self.exit_code,
             "session_id": self.session_id,
+            "codex_home": self.codex_home,
+            "ephemeral": self.ephemeral,
+            "resume_session_id": self.resume_session_id,
             "fork_from_session_id": self.fork_from_session_id,
-            "tokens_used": self.tokens_used,
-            "usage": self.usage if self.saw_usage else None,
+            "tokens_used": None,
+            "usage": None,
+            "usage_baseline": self.usage_baseline,
+            **self.usage_stream.fields(),
+            **self.usage_result,
             "changed_files": list(self.changed_files),
             "worktree": self.worktree,
             "result": self.result,
@@ -1036,6 +1037,8 @@ class RunManager:
                 effort=resolved_effort,
                 prompt=prompt,
                 persist=persist,
+                codex_home=str(codex_home),
+                ephemeral="--ephemeral" in cmd,
                 resume_session_id=resume_sid_str,
                 fork_from_session_id=fork_sid_str,
                 worktree=worktree_info,
@@ -1101,12 +1104,20 @@ class RunManager:
         timeout: int,
     ) -> None:
         env = codex_run.build_exec_env()
+        codex_home = codex_run.usage_codex_home(
+            {"codex_home": env.get("CODEX_HOME") or state.codex_home}, codex_run.get_codex_home(),
+        )
         stdin_prompt = state.prompt if os.name == "nt" else None
         sandbox = "workspace-write" if state.mode == "write" else "read-only"
         timed_out = False
         log_lines: list[str] = []
+        baseline_id = state.resume_session_id or state.fork_from_session_id
+        baseline = codex_run.UsageRollouts(codex_home).baseline(baseline_id, state.started_at) if baseline_id else None
 
         with state.lock:
+            state.codex_home = str(codex_home)
+            state.ephemeral = "--ephemeral" in cmd
+            state.usage_baseline = baseline
             if state.status == "cancelled":
                 state.finished_at = time.time()
                 state.duration_sec = round(state.finished_at - state.started_at, 2)
@@ -1160,9 +1171,6 @@ class RunManager:
         timeout_lock = threading.Lock()
         last_activity_at = time.monotonic()
         stop_watchdog = threading.Event()
-        activity_events = frozenset(
-            {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed"}
-        )
 
         def touch_activity() -> None:
             nonlocal last_activity_at
@@ -1204,12 +1212,17 @@ class RunManager:
                     except json.JSONDecodeError:
                         evt = None
                     if isinstance(evt, dict):
-                        if evt.get("type") in activity_events:
+                        if evt.get("type") in codex_run.PROGRESS_EVENTS:
                             touch_activity()
                         self._handle_json_event(state, evt)
                         continue
 
-                if "ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower():
+                if codex_run.is_reconnect_error(stripped):
+                    with state.lock:
+                        state.error = state.error or stripped
+                        self._append_event(state, codex_run.reconnect_notice(stripped))
+                        self._persist_state(state)
+                elif "ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower():
                     with state.lock:
                         self._append_event(state, {"kind": "log", "text": stripped})
                         self._persist_state(state)
@@ -1263,23 +1276,30 @@ class RunManager:
                 state.model = fallback["model"]
             if state.session_id is None and isinstance(fallback.get("session_id"), str):
                 state.session_id = fallback["session_id"]
-            if state.saw_usage:
-                state.tokens_used = (
-                    state.usage["input_tokens"] + state.usage["output_tokens"]
-                )
-            elif state.tokens_used is None and isinstance(fallback.get("tokens_used"), int):
-                state.tokens_used = fallback["tokens_used"]
-            if state.status != "cancelled":
+            final_status = state.status
+            if final_status != "cancelled":
                 if timed_out:
-                    state.status = "error"
-                    state.error = f"Timed out after {timeout}s of inactivity (since last command/event)"
-                    self._append_event(state, {"kind": "error", "message": state.error})
+                    final_status = "error"
+                    if not state.error or codex_run.is_reconnect_error(state.error):
+                        state.error = f"Timed out after {timeout}s of inactivity (since last command/event)"
+                        self._append_event(state, {"kind": "error", "message": state.error})
                 elif state.exit_code == 0:
-                    state.status = "done"
+                    final_status = "done"
+                    if codex_run.is_reconnect_error(state.error):
+                        state.error = None
                 else:
-                    state.status = "error"
-                    if not state.error:
+                    final_status = "error"
+                    if not state.error or codex_run.is_reconnect_error(state.error):
                         state.error = f"codex exited with code {state.exit_code}"
+            snapshot = {
+                **state.to_summary_dict(), "status": final_status,
+                "usage_cumulative_total": fallback.get("tokens_used"),
+            }
+        usage = codex_run.run_usage_updates(snapshot, self.data_dir)
+        with state.lock:
+            if state.status != "cancelled":
+                state.status = final_status
+            state.usage_result = usage
             self._persist_state(state)
             final_summary = state.to_summary_dict()
             state.done_event.set()
@@ -1291,6 +1311,9 @@ class RunManager:
     def _handle_json_event(self, state: RunState, evt: dict[str, Any]) -> None:
         etype = evt.get("type")
         with state.lock:
+            observed_usage = state.usage_stream.observe(evt)
+            if (etype in codex_run.PROGRESS_EVENTS or observed_usage) and codex_run.is_reconnect_error(state.error):
+                state.error = None
             if etype == "thread.started":
                 tid = evt.get("thread_id")
                 if isinstance(tid, str) and tid:
@@ -1347,32 +1370,7 @@ class RunManager:
                             },
                         )
             elif etype == "turn.completed":
-                u = evt.get("usage") or {}
-                if isinstance(u, dict):
-                    state.saw_usage = True
-                    in_t = int(u.get("input_tokens") or 0)
-                    c_t = int(u.get("cached_input_tokens") or 0)
-                    out_t = int(u.get("output_tokens") or 0)
-                    r_t = int(u.get("reasoning_output_tokens") or 0)
-                    state.usage["input_tokens"] += in_t
-                    state.usage["cached_input_tokens"] += c_t
-                    state.usage["output_tokens"] += out_t
-                    state.usage["reasoning_output_tokens"] += r_t
-                    state.tokens_used = (
-                        state.usage["input_tokens"] + state.usage["output_tokens"]
-                    )
-                    self._append_event(
-                        state,
-                        {
-                            "kind": "turn_done",
-                            "usage": {
-                                "input_tokens": in_t,
-                                "cached_input_tokens": c_t,
-                                "output_tokens": out_t,
-                                "reasoning_output_tokens": r_t,
-                            },
-                        },
-                    )
+                self._append_event(state, {"kind": "turn_done"})
             elif etype in ("error", "turn.failed"):
                 err_obj = evt.get("error")
                 msg = (
@@ -1380,8 +1378,9 @@ class RunManager:
                     or (err_obj.get("message") if isinstance(err_obj, dict) else None)
                     or json.dumps(evt, ensure_ascii=False)
                 )
-                state.error = str(msg)
-                self._append_event(state, {"kind": "error", "message": state.error})
+                if not codex_run.is_reconnect_error(msg) or not state.error:
+                    state.error = str(msg)
+                self._append_event(state, codex_run.reconnect_notice(str(msg)))
             self._persist_state(state)
 
     def _enrich_run_binding(
@@ -1414,6 +1413,8 @@ class RunManager:
 
     def _normalize_persisted_state(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize external/persisted state snapshots and detect dead external/orphaned processes."""
+        if data.get("status") == "done" and codex_run.is_reconnect_error(data.get("error")):
+            data["error"] = None
         if data.get("status") == "running":
             raw_pid = data.get("pid")
             pid = raw_pid if isinstance(raw_pid, int) else None
@@ -1431,6 +1432,19 @@ class RunManager:
                     else "MCP server restarted before this run completed."
                 )
         return self._enrich_run_binding(data)
+
+    def _with_current_usage(self, summary: dict[str, Any]) -> dict[str, Any]:
+        if summary.get("status") in ("running", "error", "cancelled"):
+            usage = codex_run.run_usage_updates(summary, self.data_dir)
+            for key in ("tokens_used", "usage"):
+                if key in usage:
+                    summary[key] = usage[key]
+        for key in (
+            "usage_baseline", "usage_cumulative", "usage_responses", "usage_steps",
+            "usage_stream_responses", "usage_stream_snapshots", "usage_turn_ids",
+        ):
+            summary.pop(key, None)
+        return summary
 
     def wait_run(self, run_id: str, timeout: int = 150) -> dict[str, Any]:
         with self._lock:
@@ -1457,7 +1471,7 @@ class RunManager:
             persisted.pop("events", None)
             persisted.pop("seq", None)
             persisted.setdefault("changed_files", [])
-            return persisted
+            return self._with_current_usage(persisted)
 
         finished = state.done_event.wait(timeout=timeout if timeout > 0 else None)
         with state.lock:
@@ -1468,7 +1482,7 @@ class RunManager:
                 f"Worker is still running; call wait_codex_task(run_id={run_id!r}) again "
                 "to continue waiting."
             )
-        return summary
+        return self._with_current_usage(summary)
 
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
         with self._lock:
@@ -1480,7 +1494,7 @@ class RunManager:
                 latest_seq = state.seq
             summary["events"] = events
             summary["latest_seq"] = latest_seq
-            return summary
+            return self._with_current_usage(summary)
 
         persisted = self._load_persisted_state(run_id)
         if persisted is None:
@@ -1490,7 +1504,7 @@ class RunManager:
         latest_seq = int(persisted.pop("seq", len(all_events)))
         persisted["events"] = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
         persisted["latest_seq"] = latest_seq
-        return persisted
+        return self._with_current_usage(persisted)
 
     def list_runs(self, limit: int = 25) -> list[dict[str, Any]]:
         seen: dict[str, dict[str, Any]] = {}

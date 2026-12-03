@@ -31,9 +31,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from bisect import bisect_right
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, NamedTuple
 
 try:
     import tomllib  # Python 3.11+
@@ -48,6 +51,14 @@ DEFAULT_SCHEMA = (
     else SCRIPT_DIR / "handoff_schema.json"
 )
 USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+USAGE_ACCOUNTING_VERSION = 2
+VERIFIED_USAGE = frozenset({"responses", "cumulative_delta"})
+TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
+PROGRESS_EVENTS = frozenset({
+    "thread.started", "turn.started", "turn.completed", "item.started", "item.updated", "item.completed",
+    "response.completed", "token_usage_record", "token_count",
+})
 DEFAULT_UPDATE_REPO = "LaymanBrian/agy-codex-worker"
 DEFAULT_UPDATE_BRANCH = "main"
 UPDATE_CACHE_FILENAME = "update_check.json"
@@ -403,13 +414,15 @@ def cleanup_isolated_worktree(worktree_info: dict[str, str] | None) -> None:
 
 def atomic_write_json(target: Path, payload: Any, *, indent: int | None = None) -> None:
     """Atomically write JSON via a collision-free temporary file in the same directory."""
+    _atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=indent))
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
     tmp_path = target.parent / tmp_name
     try:
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8"
-        )
+        tmp_path.write_text(content, encoding="utf-8")
         os.replace(tmp_path, target)
     finally:
         if tmp_path.exists():
@@ -719,6 +732,16 @@ def parse_telemetry(log_text: str) -> dict[str, object]:
     }
 
 
+def is_reconnect_error(message: object) -> bool:
+    return isinstance(message, str) and message.lstrip().casefold().startswith(
+        ("reconnecting...", "reconnecting…")
+    )
+
+
+def reconnect_notice(text: str) -> dict[str, str]:
+    return {"kind": "reconnect" if is_reconnect_error(text) else "error", "message": text}
+
+
 def truncate_text(text: str, limit: int = 100) -> str:
     """Collapse whitespace and truncate long strings for clean stderr progress lines."""
     clean = " ".join(text.split())
@@ -1016,6 +1039,8 @@ class PanelStateSyncer:
             "duration_sec": None,
             "exit_code": None,
             "session_id": None,
+            "resume_session_id": meta.get("resume_session_id"),
+            "resumed": meta.get("resumed", False),
             "fork_from_session_id": meta.get("fork_from_session_id"),
             "tokens_used": None,
             "usage": None,
@@ -1239,26 +1264,35 @@ def run_codex(
     cwd: Path | None = None,
     stdin_prompt: str | None = None,
     sandbox: str = "read-only",
+    resume_session_id: str | None = None,
+    resumed: bool = False,
+    fork_from_session_id: str | None = None,
 ) -> dict[str, object]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
     env = build_exec_env()
+    codex_home = usage_codex_home({"codex_home": env.get("CODEX_HOME")}, get_codex_home())
     start = time.monotonic()
+    started_at = time.time()
+    rollouts = UsageRollouts(codex_home)
+    baseline_id = resume_session_id or fork_from_session_id
+    baseline = rollouts.baseline(baseline_id, started_at) if baseline_id else None
     timed_out = False
     log_lines: list[str] = []
 
     syncer = PanelStateSyncer(get_shared_runs_dir(), panel_meta) if panel_meta is not None else None
+    ephemeral = "--ephemeral" in cmd
+    if syncer is not None:
+        syncer.state.update(
+            codex_home=str(codex_home), ephemeral=ephemeral, usage_baseline=baseline,
+            resume_session_id=resume_session_id, resumed=resumed, fork_from_session_id=fork_from_session_id,
+        )
     effective_cwd = cwd or (Path(str(panel_meta["cwd"])) if panel_meta and panel_meta.get("cwd") else None)
 
     session_id: str | None = None
     last_agent_message = ""
     changed_files: list[str] = []
-    usage_totals = {
-        "input_tokens": 0,
-        "cached_input_tokens": 0,
-        "output_tokens": 0,
-        "reasoning_output_tokens": 0,
-    }
-    saw_usage = False
+    stream_usage = UsageStream()
+    stream_error = None
 
     proc = subprocess.Popen(
         cmd,
@@ -1281,9 +1315,6 @@ def run_codex(
     last_activity_at = time.monotonic()
     stop_watchdog = threading.Event()
     is_json_stream = "--json" in cmd
-    activity_events = frozenset(
-        {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed"}
-    )
 
     def touch_activity() -> None:
         nonlocal last_activity_at
@@ -1331,8 +1362,17 @@ def run_codex(
                     event = None
                 if isinstance(event, dict):
                     etype = event.get("type")
-                    if etype in activity_events:
+                    observed_usage = stream_usage.observe(event)
+                    if observed_usage and syncer is not None:
+                        syncer.state.update(stream_usage.fields())
+                        syncer.write()
+                    if etype in PROGRESS_EVENTS or observed_usage:
                         touch_activity()
+                        if is_reconnect_error(stream_error):
+                            stream_error = None
+                            if syncer is not None:
+                                syncer.state["error"] = None
+                                syncer.write()
                     if etype == "thread.started":
                         tid = event.get("thread_id")
                         if isinstance(tid, str) and tid:
@@ -1412,42 +1452,10 @@ def run_codex(
                         elif etype == "item.completed" and itype:
                             emit_progress(quiet, itype)
                     elif etype == "turn.completed":
-                        u = event.get("usage") or {}
-                        if isinstance(u, dict):
-                            saw_usage = True
-                            in_t = int(u.get("input_tokens") or 0)
-                            c_t = int(u.get("cached_input_tokens") or 0)
-                            out_t = int(u.get("output_tokens") or 0)
-                            r_t = int(u.get("reasoning_output_tokens") or 0)
-                            usage_totals["input_tokens"] += in_t
-                            usage_totals["cached_input_tokens"] += c_t
-                            usage_totals["output_tokens"] += out_t
-                            usage_totals["reasoning_output_tokens"] += r_t
-                            emit_progress(
-                                quiet,
-                                (
-                                    f"turn done (in={_fmt_tok_compact(in_t)}, "
-                                    f"cached={_fmt_tok_compact(c_t)}, "
-                                    f"out={_fmt_tok_compact(out_t)})"
-                                ),
-                            )
-                            if syncer is not None:
-                                syncer.state["usage"] = dict(usage_totals)
-                                syncer.state["tokens_used"] = (
-                                    usage_totals["input_tokens"] + usage_totals["output_tokens"]
-                                )
-                                syncer.append_event(
-                                    {
-                                        "kind": "turn_done",
-                                        "usage": {
-                                            "input_tokens": in_t,
-                                            "cached_input_tokens": c_t,
-                                            "output_tokens": out_t,
-                                            "reasoning_output_tokens": r_t,
-                                        },
-                                    }
-                                )
-                                syncer.write()
+                        emit_progress(quiet, "turn done")
+                        if syncer is not None:
+                            syncer.append_event({"kind": "turn_done"})
+                            syncer.write()
                     elif etype in ("error", "turn.failed"):
                         err_obj = event.get("error")
                         msg = (
@@ -1456,16 +1464,29 @@ def run_codex(
                             or stripped
                         )
                         emit_progress(quiet, f"error: {truncate_text(str(msg), 160)}")
+                        if not is_reconnect_error(msg) or not stream_error:
+                            stream_error = str(msg)
                         if syncer is not None:
-                            syncer.state["error"] = str(msg)
-                            syncer.append_event({"kind": "error", "message": str(msg)})
+                            syncer.state["error"] = stream_error
+                            syncer.append_event(reconnect_notice(str(msg)))
                             syncer.write()
                     continue
 
-            if "ERROR" in stripped or "fatal" in stripped.lower():
+            if is_reconnect_error(stripped):
+                stream_error = stream_error or stripped
+                if syncer is not None:
+                    syncer.state["error"] = stream_error
+                    syncer.append_event(reconnect_notice(stripped))
+                    syncer.write()
+            elif "ERROR" in stripped or "fatal" in stripped.lower():
                 emit_progress(quiet, truncate_text(stripped, 160))
                 if syncer is not None:
                     syncer.append_event({"kind": "log", "text": stripped})
+                    syncer.write()
+            elif not is_json_stream and is_reconnect_error(stream_error):
+                stream_error = None
+                if syncer is not None:
+                    syncer.state["error"] = None
                     syncer.write()
 
         if timed_out and proc.poll() is None:
@@ -1524,44 +1545,55 @@ def run_codex(
 
     fallback = parse_telemetry(combined_log)
     resolved_session = session_id or fallback["session_id"]
-    resolved_tokens = (
-        usage_totals["input_tokens"] + usage_totals["output_tokens"]
-        if saw_usage
-        else fallback["tokens_used"]
-    )
     resolved_model = fallback["model"] or fallback_model
+    finished_at = time.time()
+    cancelled = syncer is not None and syncer.was_cancelled_externally()
+    final_status = "cancelled" if cancelled else ("done" if exit_code == 0 and not timed_out else "error")
+    usage = run_usage_updates({
+        "run_id": syncer.run_id if syncer is not None else None,
+        "started_at": syncer.started_at if syncer is not None else started_at,
+        "finished_at": finished_at,
+        "status": final_status,
+        "exit_code": exit_code,
+        "session_id": resolved_session,
+        "codex_home": str(codex_home),
+        "ephemeral": ephemeral,
+        "resume_session_id": resume_session_id,
+        "resumed": resumed,
+        "fork_from_session_id": fork_from_session_id,
+        "usage_cumulative_total": fallback["tokens_used"],
+        "usage_baseline": baseline,
+        **stream_usage.fields(),
+    }, syncer.state_path.parent.parent.parent if syncer is not None else None)
+    usage = {"tokens_used": None, **usage}
 
-    if syncer is not None:
-        cancelled = syncer.was_cancelled_externally()
-        final_status = (
-            "cancelled"
-            if cancelled
-            else ("done" if (exit_code == 0 and not timed_out) else "error")
+    error = stream_error
+    if cancelled:
+        error = "Cancelled by user."
+    elif final_status == "done":
+        if is_reconnect_error(error):
+            error = None
+    elif not error or is_reconnect_error(error):
+        error = (
+            f"Timed out after {timeout}s of inactivity (since last command/event)"
+            if timed_out else f"codex exited with code {exit_code}"
         )
+    if syncer is not None:
         syncer.state.update(
             {
                 "pid": None,
                 "ok": final_status == "done",
                 "status": final_status,
                 "model": resolved_model,
-                "finished_at": time.time(),
+                "finished_at": finished_at,
                 "duration_sec": duration_sec,
                 "elapsed_sec": duration_sec,
                 "exit_code": exit_code,
                 "session_id": resolved_session,
-                "tokens_used": resolved_tokens,
-                "usage": dict(usage_totals) if saw_usage else None,
+                **usage,
                 "changed_files": list(changed_files),
                 "result": parsed_result,
-                "error": (
-                    "Cancelled by user."
-                    if cancelled
-                    else (
-                        f"Timed out after {timeout}s of inactivity (since last command/event)"
-                        if timed_out
-                        else (None if exit_code == 0 else (syncer.state.get("error") or f"codex exited with code {exit_code}"))
-                    )
-                ),
+                "error": error,
             }
         )
         syncer.write()
@@ -1577,30 +1609,460 @@ def run_codex(
         "duration_sec": duration_sec,
         "model": resolved_model,
         "session_id": resolved_session,
-        "tokens_used": resolved_tokens,
+        **{key: usage[key] for key in ("tokens_used", "usage", "usage_accounting") if key in usage},
         "changed_files": list(changed_files),
         "result": parsed_result,
         "output_file": str(output_file),
         "log_file": str(log_file),
     }
-    if saw_usage:
-        summary["usage"] = usage_totals
     if diagnostic:
         summary["diagnostic"] = diagnostic
+    if error:
+        summary["error"] = error
     return summary
+
+
+def normalize_usage(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, dict) or not any(field in raw for field in USAGE_FIELDS):
+        return None
+    try:
+        usage = {field: int(raw.get(field) or 0) for field in USAGE_FIELDS}
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return usage if all(value >= 0 for value in usage.values()) else None
+
+
+def _token_total(usage: dict[str, int]) -> int:
+    return usage["input_tokens"] + usage["output_tokens"]
+
+
+def _sum_usage(entries: Iterable[dict[str, int]]) -> dict[str, int]:
+    totals = dict.fromkeys(USAGE_FIELDS, 0)
+    for usage in entries:
+        for field in USAGE_FIELDS:
+            totals[field] += usage[field]
+    return totals
+
+
+def _rollout_timestamp(raw: object) -> float | None:
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return parsed.timestamp() if parsed.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+class UsageResponse(NamedTuple):
+    response_id: str
+    timestamp: float
+    usage: dict[str, int]
+
+
+class TurnResponse(NamedTuple):
+    turn_id: str | None
+    response: UsageResponse
+    cumulative: dict[str, int] | None
+
+
+class RolloutUsage(NamedTuple):
+    created_at: float | None
+    parent_id: str | None
+    parent_offset: int | None
+    turns: dict[str, float]
+    responses: list[TurnResponse]
+    cumulative: list[tuple[float, int, dict[str, int], str | None]]
+
+
+class UsageStream:
+    """Retain the usage telemetry emitted by this invocation, including ephemeral runs."""
+
+    def __init__(self) -> None:
+        self.turn_ids: set[str] = set()
+        self.responses: dict[str, UsageResponse] = {}
+        self.snapshots: list[tuple[float, dict[str, int]]] = []
+
+    def observe(self, event: dict[str, Any]) -> bool:
+        payload = event.get("payload")
+        data = payload if isinstance(payload, dict) else event
+        kind = data.get("type") or event.get("type")
+        turn_id = data.get("turn_id")
+        if kind in ("turn.started", "turn.completed", "turn.failed", "task_started") and isinstance(turn_id, str):
+            self.turn_ids.add(turn_id)
+        response = data.get("response") if kind == "response.completed" else data
+        if not isinstance(response, dict):
+            return False
+        if kind in ("token_usage_record", "response.completed"):
+            response_id = response.get("response_id") or response.get("id")
+            raw_usage = response.get("usage")
+            if kind == "response.completed" and isinstance(raw_usage, dict):
+                input_details = raw_usage.get("input_tokens_details")
+                output_details = raw_usage.get("output_tokens_details")
+                raw_usage = {
+                    "cached_input_tokens": input_details.get("cached_tokens") if isinstance(input_details, dict) else None,
+                    "reasoning_output_tokens": output_details.get("reasoning_tokens") if isinstance(output_details, dict) else None,
+                    **raw_usage,
+                }
+            usage = normalize_usage(raw_usage)
+            if not isinstance(response_id, str) or not response_id or usage is None:
+                return False
+            timestamp = _rollout_timestamp(event.get("timestamp")) or time.time()
+            self.responses.setdefault(response_id, UsageResponse(response_id, timestamp, usage))
+            if (cumulative := normalize_usage(response.get("thread_token_usage"))) is not None:
+                self.snapshots.append((timestamp, cumulative))
+            if isinstance(turn_id, str):
+                self.turn_ids.add(turn_id)
+            return True
+        if kind == "token_count":
+            info = data.get("info")
+            usage = normalize_usage(info.get("total_token_usage")) if isinstance(info, dict) else None
+        elif kind in ("turn.completed", "turn.failed"):
+            usage = normalize_usage(data.get("usage"))
+        else:
+            return kind in ("turn.started", "task_started") and isinstance(turn_id, str)
+        if usage is None:
+            return False
+        timestamp = _rollout_timestamp(event.get("timestamp")) or time.time()
+        self.snapshots.append((timestamp, usage))
+        return True
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            "usage_turn_ids": sorted(self.turn_ids),
+            "usage_stream_responses": [list(item) for item in self.responses.values()],
+            "usage_stream_snapshots": [list(item) for item in self.snapshots],
+            "usage_cumulative": self.snapshots[-1][1] if self.snapshots else None,
+        }
+
+
+@lru_cache(maxsize=192)
+def _read_usage_rollout(path: Path, mtime_ns: int, size: int, session_id: str) -> RolloutUsage | None:
+    """Read a fixed prefix so records appended during a scan are read on the next scan."""
+    turns: dict[str, float] = {}
+    responses: list[TurnResponse] = []
+    cumulative: list[tuple[float, int, dict[str, int], str | None]] = []
+    created_at = parent_id = parent_offset = None
+    with path.open("rb") as stream:
+        offset = 0
+        while offset < size:
+            line = stream.readline(size - offset)
+            if not line:
+                break
+            offset += len(line)
+            if not any(kind in line for kind in (
+                b'"session_meta"', b'"task_started"', b'"token_usage_record"', b'"token_count"',
+            )):
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(event, dict) or not isinstance(payload := event.get("payload"), dict):
+                continue
+            timestamp = _rollout_timestamp(event.get("timestamp"))
+            if timestamp is None:
+                continue
+            kind = event.get("type")
+            usage = None
+            turn_id = payload.get("turn_id")
+            turn_id = turn_id if isinstance(turn_id, str) else None
+            if kind == "session_meta":
+                if (payload.get("id") or payload.get("session_id")) != session_id:
+                    return None
+                created_at = _rollout_timestamp(payload.get("timestamp")) or timestamp
+                history = payload.get("history_base")
+                history = history if isinstance(history, dict) else {}
+                parent = payload.get("forked_from_id") or history.get("thread_id")
+                parent_id = parent if isinstance(parent, str) else None
+                end_offset = history.get("end_byte_offset")
+                parent_offset = end_offset if type(end_offset) is int and end_offset > 0 else None
+            elif kind == "token_usage_record":
+                owner = payload.get("thread_id") or payload.get("session_id")
+                if owner != session_id:
+                    continue
+                response_id = payload.get("response_id")
+                response_usage = normalize_usage(payload.get("usage"))
+                if isinstance(response_id, str) and response_id and response_usage is not None:
+                    responses.append(TurnResponse(
+                        turn_id,
+                        UsageResponse(response_id, timestamp, response_usage),
+                        normalize_usage(payload.get("turn_token_usage")),
+                    ))
+                usage = normalize_usage(payload.get("thread_token_usage"))
+            elif kind == "event_msg":
+                if payload.get("type") == "task_started" and isinstance(payload.get("turn_id"), str):
+                    turns.setdefault(payload["turn_id"], timestamp)
+                if payload.get("type") == "token_count" and isinstance(info := payload.get("info"), dict):
+                    usage = normalize_usage(info.get("total_token_usage"))
+            if usage is not None:
+                cumulative.append((timestamp, offset, usage, turn_id))
+    if created_at is None:
+        return None
+    return RolloutUsage(created_at, parent_id, parent_offset, turns, responses, cumulative)
+
+
+def _rollout_index_stamp(directory: Path) -> int:
+    try:
+        return directory.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+@lru_cache(maxsize=24)
+def _usage_rollout_index(
+    home: Path, stamp: tuple[int, ...], epoch: int
+) -> dict[str, list[Path]]:
+    paths: dict[str, list[Path]] = {}
+    for directory in ("sessions", "archived_sessions"):
+        for path in (home / directory).rglob("rollout-*.jsonl"):
+            match = re.fullmatch(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)", path.stem)
+            if match:
+                paths.setdefault(match[1], []).append(path)
+    return paths
+
+
+def _usage_delta(current: dict[str, int], previous: dict[str, int]) -> dict[str, int]:
+    return {field: current[field] - previous[field] for field in USAGE_FIELDS}
+
+
+def _snapshot_deltas(
+    baseline: dict[str, int], snapshots: Iterable[tuple[float, dict[str, int]]]
+) -> list[tuple[float, dict[str, int]]] | None:
+    steps = []
+    for timestamp, cumulative in snapshots:
+        delta = _usage_delta(cumulative, baseline)
+        if any(value < 0 for value in delta.values()):
+            return None
+        if any(delta.values()):
+            steps.append((timestamp, delta))
+        baseline = cumulative
+    return steps
+
+
+def _missing_usage_steps(
+    steps: list[tuple[float, dict[str, int]]], responses: Iterable[UsageResponse],
+    missing: dict[str, int],
+) -> list[tuple[float, dict[str, int]]]:
+    """Use snapshot days for missing tokens where the per-day counters can be reconciled."""
+    by_day: dict[date, tuple[float, dict[str, int]]] = {}
+    for timestamp, usage in steps:
+        day = datetime.fromtimestamp(timestamp).date()
+        previous = by_day.get(day)
+        by_day[day] = (timestamp, _sum_usage((previous[1], usage)) if previous else usage)
+    for response in responses:
+        day = datetime.fromtimestamp(response.timestamp).date()
+        if day not in by_day:
+            return [(steps[-1][0], missing)]
+        timestamp, usage = by_day[day]
+        by_day[day] = (timestamp, _usage_delta(usage, response.usage))
+    if any(value < 0 for _, usage in by_day.values() for value in usage.values()):
+        return [(steps[-1][0], missing)]
+    return [(timestamp, usage) for timestamp, usage in by_day.values() if any(usage.values())]
+
+
+class UsageRollouts:
+    """Attribute response usage to the Codex invocation that produced it."""
+
+    def __init__(self, codex_home: Path):
+        self.codex_home = codex_home
+        self.paths: dict[str, list[Path]] | None = None
+
+    def get(self, session_id: object) -> RolloutUsage | None:
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        if self.paths is None:
+            sessions = self.codex_home / "sessions"
+            recent = [
+                sessions / day.strftime("%Y/%m/%d")
+                for day in (datetime.now().date(), datetime.now().date() - timedelta(days=1))
+            ]
+            stamp = tuple(map(_rollout_index_stamp, (sessions, self.codex_home / "archived_sessions", *recent)))
+            self.paths = _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
+        for path in self.paths.get(session_id, []):
+            try:
+                stat = path.stat()
+                rollout = _read_usage_rollout(path, stat.st_mtime_ns, stat.st_size, session_id)
+            except OSError:
+                continue
+            if rollout is not None:
+                return rollout
+        return None
+
+    def baseline(self, session_id: object, before: float) -> dict[str, int] | None:
+        rollout = self.get(session_id)
+        if rollout:
+            return next((
+                usage for timestamp, _, usage, _ in reversed(rollout.cumulative) if timestamp < before
+            ), None)
+        return None
+
+    def account(
+        self, run: dict[str, Any], *, next_start: float = float("inf"),
+        other_turns: frozenset[str] = frozenset(), overlapping: bool = False,
+    ) -> dict[str, Any]:
+        start = _parse_record_timestamp(run)
+        if start is None:
+            return {}
+        finished = run.get("finished_at")
+        end = finished if isinstance(finished, (int, float)) else float("inf")
+        approximate_end = run.get("status") in ("error", "cancelled") and run.get("exit_code") is None
+        session_id = run.get("session_id") or run.get("resume_session_id")
+        rollout = None if run.get("ephemeral") else self.get(session_id)
+        if rollout is None and run.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION:
+            if run.get("usage_accounting") in VERIFIED_USAGE or run.get("usage_accounting") == "partial":
+                return {}
+        parent_id = (rollout.parent_id if rollout else None) or run.get("fork_from_session_id")
+        resumed = bool(run.get("resumed") or run.get("resume_session_id"))
+        baseline = normalize_usage(run.get("usage_baseline"))
+        samples: list[tuple[float, dict[str, int]]] = []
+        response_ids: set[str] = set()
+        responses: dict[str, UsageResponse] = {}
+        turn_samples: dict[str, list[tuple[float, dict[str, int]]]] = {}
+        scoped_turns: set[str] = set()
+
+        if rollout:
+            explicit_turns = set(run.get("usage_turn_ids") or ())
+            scoped_turns = explicit_turns or {
+                turn for turn, timestamp in rollout.turns.items()
+                if turn not in other_turns and start <= timestamp < next_start and timestamp <= end
+            }
+            # Ignore historical IDs even when a replay gives them newer timestamps.
+            response_ids.update(r.response_id for _, r, _ in rollout.responses if r.timestamp < start)
+            lineage = {session_id}
+            parent = self.get(parent_id)
+            ancestor_id, ancestor = parent_id, parent
+            while ancestor is not None and ancestor_id not in lineage:
+                lineage.add(ancestor_id)
+                response_ids.update(r.response_id for _, r, _ in ancestor.responses)
+                ancestor_id = ancestor.parent_id
+                ancestor = self.get(ancestor_id)
+            for turn_id, response, turn_cumulative in rollout.responses:
+                owned = turn_id in scoped_turns if turn_id in rollout.turns or explicit_turns else (
+                    response.timestamp < next_start and turn_id not in other_turns
+                )
+                if not owned or response.timestamp < start:
+                    continue
+                if response.timestamp > end and not (approximate_end and turn_id in scoped_turns):
+                    continue
+                if response.response_id in response_ids:
+                    continue
+                response_ids.add(response.response_id)
+                responses[response.response_id] = response
+                if turn_id and turn_cumulative is not None:
+                    turn_samples.setdefault(turn_id, []).append((response.timestamp, turn_cumulative))
+
+            prior = [usage for timestamp, _, usage, _ in rollout.cumulative if timestamp < start]
+            samples = [
+                (timestamp, usage) for timestamp, _, usage, turn_id in rollout.cumulative
+                if start <= timestamp <= end and timestamp < next_start and (
+                    turn_id is None or turn_id in scoped_turns or turn_id not in rollout.turns
+                )
+            ]
+            resumed = resumed or bool(prior) or (
+                rollout.created_at is not None and rollout.created_at < start
+            ) or any(timestamp < start for timestamp in rollout.turns.values())
+            if prior:
+                baseline = prior[-1]
+            elif parent and not resumed:
+                forked_at = rollout.created_at or start
+                baseline = next((
+                    usage for timestamp, offset, usage, _ in reversed(parent.cumulative)
+                    if timestamp <= forked_at and (rollout.parent_offset is None or offset <= rollout.parent_offset)
+                ), baseline)
+
+        for entry in run.get("usage_stream_responses") or ():
+            response_id, timestamp, usage = entry
+            if response_id not in response_ids:
+                responses.setdefault(response_id, UsageResponse(response_id, timestamp, usage))
+        if baseline is None and not (resumed or parent_id):
+            baseline = dict.fromkeys(USAGE_FIELDS, 0)
+
+        raw_cumulative = normalize_usage(run.get("usage_cumulative"))
+        raw_total = run.get("usage_cumulative_total")
+        if not rollout and not responses and not run.get("usage_stream_snapshots"):
+            if run.get("usage_accounting") in VERIFIED_USAGE:
+                return {}
+        if not rollout and not responses and "usage_cumulative" not in run:
+            # Leave unlinked historical rows intact. A known continuation cannot use its
+            # unbaselined raw total as incremental usage.
+            if not run.get("usage_accounting") and (resumed or parent_id):
+                return {"usage": None, "tokens_used": None, "usage_accounting": "unavailable"}
+            return {}
+
+        for timestamp, cumulative in run.get("usage_stream_snapshots") or ():
+            # A rollout supplies the canonical sample timestamps. A later stream sample may
+            # extend that prefix when the rollout omits a final usage event.
+            if not samples or (
+                timestamp >= samples[-1][0] and
+                all(cumulative[field] >= samples[-1][1][field] for field in USAGE_FIELDS)
+            ):
+                samples.append((timestamp, cumulative))
+        if raw_cumulative is None and not samples and not run.get("usage_accounting"):
+            raw_cumulative = normalize_usage(run.get("usage"))
+        if raw_cumulative is not None and (
+            not samples or (raw_cumulative != samples[-1][1] and all(
+                raw_cumulative[field] >= samples[-1][1][field] for field in USAGE_FIELDS
+            ))
+        ):
+            timestamp = finished or (samples[-1][0] if samples else start)
+            samples.append((timestamp, raw_cumulative))
+
+        steps = None
+        if baseline is not None and samples and not overlapping:
+            steps = _snapshot_deltas(baseline, samples)
+        if steps is None and scoped_turns and scoped_turns == turn_samples.keys():
+            # Thread totals mix parallel turns. Independently cumulative per-turn counters
+            # can still establish each owned turn's delta without using the thread counter.
+            by_turn = [_snapshot_deltas(dict.fromkeys(USAGE_FIELDS, 0), series)
+                       for series in turn_samples.values()]
+            if all(series is not None for series in by_turn):
+                steps = sorted((step for series in by_turn for step in (series or ())), key=lambda step: step[0])
+
+        if run.get("usage_accounting") in VERIFIED_USAGE and not responses and not steps:
+            return {}
+        updates: dict[str, Any] = {
+            "usage_accounting_version": USAGE_ACCOUNTING_VERSION,
+            "usage_cumulative": samples[-1][1] if samples else raw_cumulative,
+        }
+        if responses or steps is not None:
+            detailed = _sum_usage(response.usage for response in responses.values())
+            remainder: list[tuple[float, dict[str, int]]] = []
+            method = "responses" if responses else "cumulative_delta"
+            if steps:
+                missing = _usage_delta(_sum_usage(delta for _, delta in steps), detailed)
+                if all(value >= 0 for value in missing.values()) and any(missing.values()):
+                    remainder = _missing_usage_steps(steps, responses.values(), missing)
+                    method = "cumulative_delta"
+                elif _token_total(missing) > 0:
+                    method = "partial"
+            if overlapping and steps is None and responses:
+                method = "partial"
+            usage = _sum_usage((detailed, *(delta for _, delta in remainder)))
+            unattributed = 0
+            if baseline is not None and not overlapping and type(raw_total) is int:
+                unattributed = max(0, raw_total - _token_total(baseline) - _token_total(usage))
+                if unattributed:
+                    method = "partial"
+            return {
+                **updates, "usage": usage, "tokens_used": _token_total(usage) + unattributed,
+                "usage_accounting": method,
+                "usage_responses": [list(item) for item in responses.values()],
+                "usage_steps": [list(item) for item in remainder],
+                "usage_unattributed": unattributed,
+            }
+        if baseline is not None and not overlapping and type(raw_total) is int and raw_total >= _token_total(baseline):
+            return {
+                **updates, "usage": None, "tokens_used": raw_total - _token_total(baseline),
+                "usage_accounting": "unattributed",
+            }
+        if raw_cumulative is not None or samples or type(raw_total) is int:
+            return {**updates, "usage": None, "tokens_used": None, "usage_accounting": "unavailable"}
+        return {}
 
 
 def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any]:
     """Build a normalized usage ledger entry from a run summary or persisted state dict."""
-    raw_usage = summary.get("usage")
-    norm_usage: dict[str, int] | None = None
-    if isinstance(raw_usage, dict):
-        norm_usage = {
-            "input_tokens": int(raw_usage.get("input_tokens") or 0),
-            "cached_input_tokens": int(raw_usage.get("cached_input_tokens") or 0),
-            "output_tokens": int(raw_usage.get("output_tokens") or 0),
-            "reasoning_output_tokens": int(raw_usage.get("reasoning_output_tokens") or 0),
-        }
     raw_model = summary.get("model")
     model_name = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
     duration = summary.get("duration_sec")
@@ -1608,6 +2070,17 @@ def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any
         duration = summary.get("elapsed_sec")
     tokens_used = summary.get("tokens_used")
     return {
+        **{
+            key: summary[key]
+            for key in (
+                "session_id", "resume_session_id", "fork_from_session_id", "resumed", "exit_code",
+                "codex_home", "ephemeral", "usage_repaired", "usage_accounting",
+                "usage_accounting_version", "usage_baseline", "usage_cumulative", "usage_cumulative_total",
+                "usage_responses", "usage_steps", "usage_turn_ids", "usage_stream_responses",
+                "usage_stream_snapshots", "usage_unattributed",
+            )
+            if key in summary
+        },
         "run_id": str(summary.get("run_id") or ""),
         "source": str(summary.get("source") or source),
         "model": model_name,
@@ -1622,27 +2095,78 @@ def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any
             if isinstance(tokens_used, int) and not isinstance(tokens_used, bool)
             else None
         ),
-        "usage": norm_usage,
+        "usage": normalize_usage(summary.get("usage")),
     }
 
 
+@contextmanager
+def _usage_ledger_lock(data_dir: Path) -> Iterator[None]:
+    """Serialize repair and appends across worker processes."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / ".usage_ledger.lock").open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def _usage_ledger_line(record: dict[str, Any]) -> bytes:
+    return (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _read_ledger_row(line: bytes) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    return raw if isinstance(raw, dict) and isinstance(raw.get("run_id"), str) and raw["run_id"] else None
+
+
 def append_usage_ledger(data_dir: Path, record: dict[str, Any]) -> None:
-    """Append one compact JSONL usage record atomically at the OS append level."""
+    """Append a compact record without racing the ledger's atomic replacement."""
     if not record.get("run_id"):
         return
     try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        ledger_path = data_dir / USAGE_LEDGER_FILENAME
-        payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-            "utf-8"
-        )
-        fd = os.open(str(ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
+        with _usage_ledger_lock(data_dir), (data_dir / USAGE_LEDGER_FILENAME).open("a+b", buffering=0) as ledger:
+            size = ledger.seek(0, os.SEEK_END)
+            payload = _usage_ledger_line(record)
+            if size:
+                ledger.seek(-1, os.SEEK_END)
+                if ledger.read(1) != b"\n":
+                    payload = b"\n" + payload
+            try:
+                if ledger.write(payload) != len(payload):
+                    raise OSError("Incomplete write to the usage ledger")
+            except OSError:
+                ledger.truncate(size)
+                raise
     except OSError:
         pass
+
+
+def _replace_usage_ledger(target: Path, content: bytes) -> None:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}-", delete=False) as stream:
+            tmp_path = Path(stream.name)
+            if stream.write(content) != len(content):
+                raise OSError(f"Incomplete write to {target.name}")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _parse_record_timestamp(record: dict[str, Any]) -> float | None:
@@ -1661,7 +2185,7 @@ def _parse_record_timestamp(record: dict[str, Any]) -> float | None:
 
 
 def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
-    runs = len(records)
+    runs = 0
     done_runs = 0
     error_runs = 0
     cancelled_runs = 0
@@ -1671,9 +2195,14 @@ def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     cached_input_tokens = 0
     output_tokens = 0
     reasoning_output_tokens = 0
-    total_tokens = 0
+    unattributed_tokens = 0
+    unverified_runs = 0
 
     for rec in records:
+        if rec.get("count_run", True):
+            runs += 1
+            if rec.get("usage_accounting") not in VERIFIED_USAGE:
+                unverified_runs += 1
         status = str(rec.get("status") or "")
         if status == "done":
             done_runs += 1
@@ -1689,6 +2218,7 @@ def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             duration_sec += float(dur)
 
         usage = rec.get("usage")
+        unattributed_tokens += rec.get("usage_unattributed") or 0
         if isinstance(usage, dict):
             in_t = int(usage.get("input_tokens") or 0)
             c_t = int(usage.get("cached_input_tokens") or 0)
@@ -1698,11 +2228,10 @@ def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             cached_input_tokens += c_t
             output_tokens += out_t
             reasoning_output_tokens += r_t
-            total_tokens += in_t + out_t
         else:
             tok = rec.get("tokens_used")
             if isinstance(tok, int) and not isinstance(tok, bool):
-                total_tokens += tok
+                unattributed_tokens += tok
 
     uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
     cache_hit_rate = (
@@ -1720,49 +2249,33 @@ def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         "uncached_input_tokens": uncached_input_tokens,
         "output_tokens": output_tokens,
         "reasoning_output_tokens": reasoning_output_tokens,
-        "total_tokens": total_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "unattributed_tokens": unattributed_tokens,
+        "unverified_runs": unverified_runs,
         "cache_hit_rate": cache_hit_rate,
     }
 
 
-def collect_usage_stats(
-    data_dir: Path,
-    *,
-    period: str = "all",
-    model_filter: str | None = None,
-    live_records: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Aggregate Codex token usage across ledger, persisted run dirs, and live runs."""
-    if period not in ("all", "today", "7d", "30d"):
-        raise ValueError("'period' must be one of: all, today, 7d, 30d.")
-
-    by_run_id: dict[str, dict[str, Any]] = {}
-
+def _load_usage_records(
+    data_dir: Path, live_records: list[dict[str, Any]] | None = None
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    ledger: dict[str, dict[str, Any]] = {}
     ledger_path = data_dir / USAGE_LEDGER_FILENAME
     if ledger_path.is_file():
         try:
-            for line in ledger_path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    raw = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(raw, dict) and raw.get("run_id"):
+            for line in ledger_path.read_bytes().splitlines():
+                if (raw := _read_ledger_row(line)) is not None:
                     rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                    by_run_id[rec["run_id"]] = rec
+                    ledger[rec["run_id"]] = rec
         except OSError:
             pass
 
+    by_run_id = dict(ledger)
     runs_dir = data_dir / "runs"
     if runs_dir.is_dir():
         try:
             for child in runs_dir.iterdir():
                 if not child.is_dir():
-                    continue
-                existing = by_run_id.get(child.name)
-                if existing is not None and existing.get("status") in ("done", "error", "cancelled"):
                     continue
                 summary_file = child / "summary.json"
                 state_file = summary_file if summary_file.is_file() else (child / "state.json")
@@ -1775,6 +2288,10 @@ def collect_usage_stats(
                 if isinstance(raw, dict):
                     raw.setdefault("run_id", child.name)
                     rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+                    existing = by_run_id.get(rec["run_id"])
+                    if existing is not None and existing.get("status") in TERMINAL_STATUSES:
+                        # Older ledger rows omit session IDs needed to find their rollouts.
+                        rec.update(existing)
                     by_run_id[rec["run_id"]] = rec
         except OSError:
             pass
@@ -1783,52 +2300,248 @@ def collect_usage_stats(
         for raw in live_records:
             if isinstance(raw, dict) and raw.get("run_id"):
                 rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                by_run_id[rec["run_id"]] = rec
+                saved = by_run_id.get(rec["run_id"], {})
+                if saved.get("status") in TERMINAL_STATUSES and (
+                    saved.get("usage_repaired")
+                    or (saved.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION
+                        and rec.get("usage_accounting_version") != USAGE_ACCOUNTING_VERSION)
+                ):
+                    by_run_id[rec["run_id"]] = {**rec, **saved}
+                else:
+                    by_run_id[rec["run_id"]] = {**saved, **rec}
+    return ledger, by_run_id
+
+
+def usage_codex_home(run: dict[str, Any], default: Path) -> Path:
+    path = run.get("codex_home")
+    return Path(path).expanduser().absolute() if isinstance(path, str) and path else default
+
+
+def _has_final_usage(run: dict[str, Any]) -> bool:
+    status = run.get("status")
+    closed = status == "done" or (
+        status in TERMINAL_STATUSES and type(run.get("exit_code")) is int and run.get("finished_at")
+    )
+    return bool(
+        closed and run.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION
+        and run.get("usage_accounting") in VERIFIED_USAGE
+    )
+
+
+def _reconcile_usage_records(
+    records: dict[str, dict[str, Any]], rollouts: UsageRollouts, *,
+    repair: bool = False, only_run_id: str | None = None,
+) -> None:
+    homes = {rollouts.codex_home: rollouts}
+    groups: dict[tuple[Path, str], list[tuple[float, str, dict[str, Any]]]] = {}
+    for run_id, run in records.items():
+        home = usage_codex_home(run, rollouts.codex_home)
+        session_id = run.get("session_id") or run.get("resume_session_id") or run_id
+        groups.setdefault((home, session_id), []).append((_parse_record_timestamp(run) or 0, run_id, run))
+    for (home, _), items in groups.items():
+        if only_run_id is not None and all(run_id != only_run_id for _, run_id, _ in items):
+            continue
+        items.sort(key=lambda item: (item[0], item[1]))
+        starts = [start for start, _, _ in items]
+        for start, run_id, run in items:
+            if only_run_id is not None and run_id != only_run_id:
+                continue
+            if not repair and _has_final_usage(run):
+                continue
+            end = run.get("finished_at") or float("inf")
+            other_turns: set[str] = set()
+            overlapping = False
+            for peer_start, peer_id, peer in items:
+                if peer_id == run_id:
+                    continue
+                other_turns.update(peer.get("usage_turn_ids") or ())
+                if peer_start < end and start < (peer.get("finished_at") or float("inf")):
+                    overlapping = True
+            after = bisect_right(starts, start)
+            next_start = starts[after] if after < len(starts) else float("inf")
+            if home not in homes:
+                homes[home] = UsageRollouts(home)
+            run.update(homes[home].account(
+                run, next_start=next_start, other_turns=frozenset(other_turns), overlapping=overlapping,
+            ))
+
+
+def run_usage_updates(run: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
+    default = get_codex_home()
+    if data_dir is None or not run.get("run_id"):
+        return UsageRollouts(usage_codex_home(run, default)).account(run)
+    _, records = _load_usage_records(data_dir)
+    run_id = run["run_id"]
+    records[run_id] = dict(run)
+    _reconcile_usage_records(records, UsageRollouts(default), only_run_id=run_id)
+    return {key: value for key, value in records[run_id].items() if key not in run or value != run[key]}
+
+
+def _dated_usage_records(
+    records: Iterable[dict[str, Any]],
+) -> Iterator[tuple[date | None, dict[str, Any]]]:
+    """Place usage by response day and count each run once, on its start day."""
+    seen: set[str] = set()
+    for run in sorted(records, key=lambda rec: _parse_record_timestamp(rec) or 0):
+        started = _parse_record_timestamp(run)
+        run_day = datetime.fromtimestamp(started).date() if started is not None else None
+        responses = run.get("usage_responses")
+        steps = run.get("usage_steps")
+        if not isinstance(responses, list) and not isinstance(steps, list):
+            yield run_day, run
+            continue
+        by_day: dict[date, list[dict[str, int]]] = {}
+        for item in responses or ():
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                continue
+            response_id, timestamp, raw_usage = item
+            if not isinstance(response_id, str) or response_id in seen:
+                continue
+            if not isinstance(timestamp, (int, float)) or (usage := normalize_usage(raw_usage)) is None:
+                continue
+            try:
+                day = datetime.fromtimestamp(timestamp).date()
+            except (OverflowError, OSError, ValueError):
+                continue
+            seen.add(response_id)
+            by_day.setdefault(day, []).append(usage)
+        for timestamp, raw_usage in steps or ():
+            if (usage := normalize_usage(raw_usage)) is not None:
+                day = datetime.fromtimestamp(timestamp).date()
+                by_day.setdefault(day, []).append(usage)
+        remainder = run.get("usage_unattributed") or 0
+        remainder_day = datetime.fromtimestamp(run["finished_at"]).date() if remainder and run.get("finished_at") else run_day
+        yield run_day, {
+            **run, "usage": _sum_usage(by_day.pop(run_day, [])),
+            "usage_unattributed": remainder if remainder_day == run_day else 0,
+        }
+        if remainder_day != run_day and remainder_day is not None:
+            by_day.setdefault(remainder_day, [])
+        for day, usages in by_day.items():
+            yield day, {
+                "model": run["model"], "count_run": False, "usage": _sum_usage(usages),
+                "usage_unattributed": remainder if day == remainder_day else 0,
+            }
+
+
+def repair_usage(data_dir: Path, *, codex_home: Path | None = None) -> dict[str, int]:
+    """Atomically rewrite corrected terminal rows and refresh their persisted summaries."""
+    ledger, records = _load_usage_records(data_dir)
+    _reconcile_usage_records(records, UsageRollouts(codex_home or get_codex_home()), repair=True)
+    result = {"ledger_rows_updated": 0, "run_files_updated": 0, "unverified_runs": 0}
+    terminal = {key: rec for key, rec in records.items() if rec.get("status") in TERMINAL_STATUSES}
+    corrections = {}
+    for run_id, rec in terminal.items():
+        if rec.get("usage_accounting") not in VERIFIED_USAGE:
+            result["unverified_runs"] += 1
+        if (
+            rec.get("usage_accounting") in VERIFIED_USAGE | {"partial"}
+            and rec.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION and ledger.get(run_id) != rec
+        ):
+            corrections[run_id] = {**rec, "usage_repaired": True}
+    if corrections:
+        path = data_dir / USAGE_LEDGER_FILENAME
+        with _usage_ledger_lock(data_dir):
+            previous = path.read_bytes() if path.exists() else b""
+            lines = previous.splitlines(keepends=True)
+            latest = {}
+            for index, line in enumerate(lines):
+                if (raw := _read_ledger_row(line)) is not None:
+                    latest[raw["run_id"]] = (index, raw)
+            for run_id, corrected in corrections.items():
+                if entry := latest.get(run_id):
+                    index, raw = entry
+                    current = build_usage_record(raw, source="mcp")
+                    if current != ledger.get(run_id):
+                        # A newer writer finished while its rollout was being scanned.
+                        terminal.pop(run_id, None)
+                        continue
+                    lines[index] = _usage_ledger_line({**raw, **corrected})
+                else:
+                    if lines and not lines[-1].endswith(b"\n"):
+                        lines[-1] += b"\n"
+                    lines.append(_usage_ledger_line(corrected))
+                terminal[run_id] = corrected
+                result["ledger_rows_updated"] += 1
+            if result["ledger_rows_updated"]:
+                backup = path.with_suffix(".jsonl.bak")
+                if previous and not backup.exists():
+                    _replace_usage_ledger(backup, previous)
+                _replace_usage_ledger(path, b"".join(lines))
+    for run_id, rec in terminal.items():
+        if Path(run_id).name != run_id or run_id in (".", ".."):
+            continue
+        for name in ("summary.json", "state.json"):
+            target = data_dir / "runs" / run_id / name
+            try:
+                original = json.loads(target.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if not isinstance(original, dict) or original.get("status") != rec["status"]:
+                continue
+            updated = dict(original)
+            if rec.get("usage_accounting") in VERIFIED_USAGE | {"partial"}:
+                for key in (
+                    "usage", "tokens_used", "usage_accounting", "usage_accounting_version",
+                    "usage_cumulative", "usage_responses", "usage_steps", "usage_repaired", "usage_unattributed",
+                ):
+                    if key in rec:
+                        updated[key] = rec[key]
+            if rec["status"] == "done" and is_reconnect_error(updated.get("error")):
+                updated["error"] = None
+            if updated != original:
+                atomic_write_json(target, updated)
+                result["run_files_updated"] += 1
+    return result
+
+
+def collect_usage_stats(
+    data_dir: Path,
+    *,
+    period: str = "all",
+    model_filter: str | None = None,
+    live_records: list[dict[str, Any]] | None = None,
+    codex_home: Path | None = None,
+) -> dict[str, Any]:
+    """Aggregate reconciled usage from the ledger, disk, and live runs."""
+    if period not in ("all", "today", "7d", "30d"):
+        raise ValueError("'period' must be one of: all, today, 7d, 30d.")
+    _, by_run_id = _load_usage_records(data_dir, live_records)
+    _reconcile_usage_records(by_run_id, UsageRollouts(codex_home or get_codex_home()))
 
     normalized_filter = (
         model_filter.strip()
         if isinstance(model_filter, str) and model_filter.strip()
         else None
     )
-    all_records = list(by_run_id.values())
-    if normalized_filter is not None:
-        target_lower = normalized_filter.lower()
-        all_records = [
-            r
-            for r in all_records
-            if str(r.get("model") or "unknown").strip().lower() == target_lower
-        ]
-
     now_local = datetime.now().astimezone()
     today = now_local.date()
     heatmap_start = today - timedelta(weeks=12, days=today.weekday())
-    today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_ts = today_start.timestamp()
-    cutoffs: dict[str, float | None] = {
+    cutoffs = {
         "all": None,
-        "today": today_ts,
-        "7d": (today_start - timedelta(days=6)).timestamp(),
-        "30d": (today_start - timedelta(days=29)).timestamp(),
+        "today": today,
+        "7d": today - timedelta(days=6),
+        "30d": today - timedelta(days=29),
     }
-    cutoff_ts = cutoffs[period]
+    cutoff = cutoffs[period]
 
     today_records: list[dict[str, Any]] = []
     period_records: list[dict[str, Any]] = []
     model_groups: dict[str, list[dict[str, Any]]] = {}
     day_groups: dict[str, list[dict[str, Any]]] = {}
     heatmap_groups: dict[date, list[dict[str, Any]]] = {}
-    for rec in all_records:
-        ts = _parse_record_timestamp(rec)
-        day = datetime.fromtimestamp(ts).date() if ts is not None else None
+    for day, rec in _dated_usage_records(by_run_id.values()):
+        model = str(rec.get("model") or "unknown").strip()
+        if normalized_filter is not None and model.lower() != normalized_filter.lower():
+            continue
         if day is not None and heatmap_start <= day <= today:
             heatmap_groups.setdefault(day, []).append(rec)
-        if ts is not None and ts >= today_ts:
+        if day == today:
             today_records.append(rec)
-        if cutoff_ts is not None and (ts is None or ts < cutoff_ts):
+        if cutoff is not None and (day is None or not cutoff <= day <= today):
             continue
         period_records.append(rec)
-        m_key = str(rec.get("model") or "unknown")
-        model_groups.setdefault(m_key, []).append(rec)
+        model_groups.setdefault(model, []).append(rec)
         day_key = day.isoformat() if day is not None else "unknown"
         day_groups.setdefault(day_key, []).append(rec)
 
@@ -1854,20 +2567,23 @@ def collect_usage_stats(
             "weekday": day.weekday(),
             "runs": usage["runs"],
             "total_tokens": usage["total_tokens"],
+            "unattributed_tokens": usage["unattributed_tokens"],
             "cached_input_tokens": usage["cached_input_tokens"],
             "cache_hit_rate": usage["cache_hit_rate"],
             "level": 0,
         })
 
-    max_tokens = max(day["total_tokens"] for day in days)
-    intensity_key = "total_tokens" if max_tokens else "runs"
+    def chart_total(day: dict[str, Any]) -> int:
+        return day["total_tokens"] + day["unattributed_tokens"]
+
+    max_tokens = max(map(chart_total, days))
     peak = max_tokens or max(day["runs"] for day in days)
     active_days = 0
     for day_row in days:
-        if day_row["runs"] or day_row["total_tokens"]:
+        if day_row["runs"] or chart_total(day_row):
             active_days += 1
             # Compare to the quartile boundaries without rounding the ratio.
-            amount = 4 * day_row[intensity_key]
+            amount = 4 * (chart_total(day_row) if max_tokens else day_row["runs"])
             day_row["level"] = 1 + sum(amount > quartile * peak for quartile in (1, 2, 3))
 
     return {
@@ -1944,6 +2660,10 @@ def format_usage_report(stats: dict[str, Any]) -> str:
             f"({int(today.get('total_tokens', 0)):,}) | cache hit={today_hit}"
         ),
     ]
+    if totals.get("unverified_runs"):
+        lines.append(f"- Runs without verified input/output usage: {totals['unverified_runs']}")
+    if totals.get("unattributed_tokens"):
+        lines.append(f"- Legacy tokens without an input/output split: {totals['unattributed_tokens']:,}")
 
     heatmap = stats.get("heatmap") or {}
     heatmap_days = heatmap.get("days") or []
@@ -1953,8 +2673,10 @@ def format_usage_report(stats: dict[str, Any]) -> str:
         peak_summary = "none"
         if active_days:
             if heatmap["max_tokens"]:
-                peak_day = max(heatmap_days, key=lambda day: day["total_tokens"])
-                peak_summary = f"{peak_day['date']} ({_fmt_tok_compact(int(peak_day['total_tokens']))} tok)"
+                peak_day = max(
+                    heatmap_days, key=lambda day: day["total_tokens"] + day.get("unattributed_tokens", 0)
+                )
+                peak_summary = f"{peak_day['date']} ({_fmt_tok_compact(int(heatmap['max_tokens']))} tok)"
             else:
                 peak_day = max(heatmap_days, key=lambda day: day["runs"])
                 peak_summary = f"{peak_day['date']} ({peak_day['runs']:,} runs)"
@@ -2959,6 +3681,11 @@ def main() -> int:
         action="store_true",
         help="Print a Markdown summary table instead of JSON.",
     )
+    p_stats.add_argument(
+        "--repair",
+        action="store_true",
+        help="Persist corrections from retained rollouts before printing statistics.",
+    )
 
     p_check_upd = subparsers.add_parser(
         "check-update", help="Check GitHub for newer commits of codex-worker."
@@ -2992,6 +3719,8 @@ def main() -> int:
             if args.data_dir
             else get_shared_runs_dir().parent
         )
+        if args.repair:
+            print(json.dumps(repair_usage(data_dir), ensure_ascii=False), file=sys.stderr)
         stats = collect_usage_stats(data_dir, period=args.period, model_filter=args.model)
         if args.table:
             print(format_usage_report(stats))
@@ -3195,6 +3924,8 @@ def main() -> int:
                 "model": fallback_model,
                 "effort": fallback_effort,
                 "prompt": prompt_text,
+                "resume_session_id": args.session_id if args.subcommand == "resume" else None,
+                "resumed": args.subcommand == "resume",
                 "fork_from_session_id": (
                     args.session_id.strip() if args.subcommand == "fork" else None
                 ),
@@ -3221,6 +3952,9 @@ def main() -> int:
         cwd=cwd,
         stdin_prompt=stdin_prompt,
         sandbox=sandbox,
+        resume_session_id=args.session_id if args.subcommand == "resume" else None,
+        resumed=args.subcommand == "resume",
+        fork_from_session_id=args.session_id if args.subcommand == "fork" else None,
     )
     summary["config_mode"] = effective_config_mode
     if args.subcommand == "fork":

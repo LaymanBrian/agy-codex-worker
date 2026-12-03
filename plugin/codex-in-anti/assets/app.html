@@ -326,6 +326,7 @@
     }
 
     .usage-head strong, .heatmap-head strong, .update-head strong { font-weight: 650; }
+    .usage-note { color: var(--muted); font-size: 11.5px; }
 
     .usage-periods {
       display: inline-flex;
@@ -481,7 +482,7 @@
     .update-actions .icon-btn { background: var(--surface); border-color: var(--border); }
     .update-btn { background: var(--info-bg); border-color: var(--info-border); color: var(--info); font-weight: 650; }
     .update-btn:not(:disabled):hover { border-color: var(--ring); }
-    .update-status, .update-msg, .log-error {
+    .update-status, .update-msg, .log-error, .log-notice {
       padding: 6px 8px;
       border: 1px solid var(--status-border, var(--border-soft));
       border-radius: 6px;
@@ -922,6 +923,17 @@ function renderUpdatePanel() {
   </div>`;
 }
 
+function displayedUsage(usage) {
+  return (usage.total_tokens || 0) + (usage.unattributed_tokens || 0);
+}
+
+function usageTooltip(usage) {
+  const total = `${displayedUsage(usage).toLocaleString("en-US")} tok`;
+  return usage.unattributed_tokens
+    ? `${total}（含旧版未细分 ${usage.unattributed_tokens.toLocaleString("en-US")} tok）`
+    : total;
+}
+
 function renderHeatmap(hm) {
   if (!Array.isArray(hm?.days) || !hm.days.length) return "";
 
@@ -930,14 +942,15 @@ function renderHeatmap(hm) {
   for (const day of hm.days) {
     const selected = day.date === selectedHeatmapDate;
     const runs = `${day.runs.toLocaleString()} 次`;
-    const tokens = `${fmtTok(day.total_tokens)} tok`;
+    const tokens = `${fmtTok(displayedUsage(day))} tok`;
+    const legacy = day.unattributed_tokens ? ` · 旧版未细分 ${fmtTok(day.unattributed_tokens)} tok` : "";
     const hitRate = `缓存命中 ${day.cache_hit_rate == null ? "N/A" : `${day.cache_hit_rate}%`}`;
-    const label = ie(`${day.date} · ${runs} · ${tokens} · ${hitRate}`);
+    const label = ie(`${day.date} · ${runs} · ${tokens}${legacy} · ${hitRate}`);
     const level = Number(day.level);
     cells.push(`<button type="button" class="hm-cell hm-l${level}${selected ? " selected" : ""}" data-hm-date="${ie(day.date)}" title="${label}" aria-label="${label}" aria-pressed="${selected}"></button>`);
     if (selected) {
       const cached = `缓存 ${fmtTok(day.cached_input_tokens)} tok`;
-      detail = `<div class="heatmap-detail">${ie(`${day.date} · ${runs} · ${tokens} · ${cached} · ${hitRate}`)}</div>`;
+      detail = `<div class="heatmap-detail">${ie(`${day.date} · ${runs} · ${tokens}${legacy} · ${cached} · ${hitRate}`)}</div>`;
     }
   }
 
@@ -975,26 +988,29 @@ function renderUsagePanel() {
     const totals = usageStats.totals || {};
     const today = usageStats.today || {};
     const indicators = [
-      ["周期总计", fmtTok(totals.total_tokens), `${(totals.total_tokens || 0).toLocaleString("en-US")} tok`],
-      ["今日消耗", fmtTok(today.total_tokens), `${(today.total_tokens || 0).toLocaleString("en-US")} tok`],
+      ["周期总计", fmtTok(displayedUsage(totals)), usageTooltip(totals)],
+      ["今日消耗", fmtTok(displayedUsage(today)), usageTooltip(today)],
       ["缓存命中率", typeof totals.cache_hit_rate === "number" ? `${totals.cache_hit_rate}%` : "N/A"],
       ["运行次数", (totals.runs || 0).toLocaleString()]
     ];
     const kpis = indicators.map(([label, value, title]) => `<div class="usage-kpi">
       <div class="usage-kpi-label">${label}</div>
-      <div class="usage-kpi-val"${title ? ` title="${title}"` : ""}>${value}</div>
+      <div class="usage-kpi-val"${title ? ` title="${ie(title)}"` : ""}>${value}</div>
     </div>`).join("");
     const models = Array.isArray(usageStats.by_model) ? usageStats.by_model : [];
+    const legacy = totals.unattributed_tokens
+      ? `<div class="usage-note">周期总计含旧版未细分用量 ${fmtTok(totals.unattributed_tokens)} tok</div>`
+      : "";
     const breakdown = models.length ? `<div class="usage-table-wrap" tabindex="0" role="region" aria-label="模型用量明细">
       <table class="usage-table">
         <thead><tr><th scope="col">模型</th><th scope="col">次数</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Reasoning</th><th scope="col">总计</th></tr></thead>
         <tbody>${models.map(model => {
           const rate = typeof model.cache_hit_rate === "number" ? ` (${model.cache_hit_rate}%)` : "";
-          return `<tr><td>${ie(String(model.model || "unknown"))}</td><td>${model.runs || 0}</td><td>${fmtTok(model.input_tokens)}</td><td>${fmtTok(model.cached_input_tokens)}${rate}</td><td>${fmtTok(model.output_tokens)}</td><td>${fmtTok(model.reasoning_output_tokens)}</td><td>${fmtTok(model.total_tokens)}</td></tr>`;
+          return `<tr><td>${ie(String(model.model || "unknown"))}</td><td>${model.runs || 0}</td><td>${fmtTok(model.input_tokens)}</td><td>${fmtTok(model.cached_input_tokens)}${rate}</td><td>${fmtTok(model.output_tokens)}</td><td>${fmtTok(model.reasoning_output_tokens)}</td><td title="${ie(usageTooltip(model))}">${fmtTok(displayedUsage(model))}</td></tr>`;
         }).join("")}</tbody>
       </table>
     </div>` : '<div class="empty-hint">该时间段暂无记录</div>';
-    contents = `<div class="usage-kpis">${kpis}</div>${renderHeatmap(usageStats.heatmap)}${breakdown}`;
+    contents = `<div class="usage-kpis">${kpis}</div>${legacy}${renderHeatmap(usageStats.heatmap)}${breakdown}`;
   }
   return `<div class="usage-panel" role="region" aria-label="模型用量统计" aria-busy="${usageLoading}">${head}${contents}</div>`;
 }
@@ -1026,7 +1042,10 @@ function fileUri(path, cwd) {
   }
   return "file://" + (fullPath.startsWith("/") ? "" : "/") + encodeParts(fullPath);
 }
-function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl() {
+function zy(e,t){let n=e.replace(/\\/g,"/"),o=t.replace(/\\/g,"/").replace(/\/+$/,"");return o&&n.startsWith(o+"/")?n.slice(o.length+1):n}function rf(e){let t=(e.display_command||e.command||"").trim();if(typeof e.exit_code=="number"&&e.exit_code!==0)return{semantic:"exec",label:`Command failed (${t})`,isProseLabel:!0};if(e.status==="in_progress"||e.exit_code===null)return{semantic:"exec",label:t,isProseLabel:!1};let o=t.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i,"").trim();if(!/[|>;]/.test(o)){let r=o.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);if(r){let i=r[1].trim(),a=i.split(/\s+/);return a.length<=2?{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${i}`,isProseLabel:!0}:{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a[0]} \u7B49 ${a.length} \u4E2A\u6587\u4EF6`,isProseLabel:!0}}if(/^sed\s+-n\s+/.test(o)){let i=o.split(/\s+/),a=i[i.length-1]||"";if(a&&!a.startsWith("-"))return{semantic:"read",label:`\u5DF2\u8BFB\u53D6 ${a}`,isProseLabel:!0}}if(/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(o))return{semantic:"list",label:`\u5DF2\u5217\u51FA\u6587\u4EF6\uFF08${t}\uFF09`,isProseLabel:!0};if(/^(?:rg|grep)\s+/.test(o))return{semantic:"search",label:`\u5DF2\u641C\u7D22\uFF08${t}\uFF09`,isProseLabel:!0}}return{semantic:"exec",label:t,isProseLabel:!1}}function Sy(e){let t=[],n=[],o=0,r=()=>{n.length!==0&&(o+=1,t.push({type:"group",id:`grp_${o}`,events:n}),n=[])};for(let i of e)if(i.kind==="commentary"){r();let a=String(i.text||"").trim();a&&t.push({type:"commentary",text:a})}else n.push(i);return r(),t}function isReconnectEvent(event) {
+  return event.kind === "reconnect" || (event.kind === "error" && /^\s*reconnecting(?:\.{3}|…)/i.test(event.message || ""));
+}
+function wy(e){let t=0,n=0,o=0,r=0,i=0,a=0,s=!1;for(let y of e)if(y.kind==="command"){let _=y;_.status==="in_progress"||_.exit_code===null?s=!0:typeof _.exit_code=="number"&&_.exit_code!==0&&(a+=1);let f=rf(_);f.semantic==="read"?t+=1:f.semantic==="list"?n+=1:f.semantic==="search"?o+=1:r+=1}else y.kind==="file_change"?i+=y.changes?.length||1:y.kind==="error"&&!isReconnectEvent(y)&&(a+=1);let u=[];t>0&&u.push(`\u8BFB\u53D6 ${t} \u4E2A\u6587\u4EF6`),n>0&&u.push(`\u5217\u51FA\u76EE\u5F55 ${n} \u6B21`),o>0&&u.push(`\u641C\u7D22 ${o} \u6B21`);let l=[];u.length>0&&l.push(u.join("\u3001")),r>0&&l.push(`\u8FD0\u884C ${r} \u6761\u547D\u4EE4`),i>0&&l.push(`\u53D8\u66F4 ${i} \u4E2A\u6587\u4EF6`);let p=be.terminal;i>0&&r===0&&u.length===0?p=be.fileEdit:u.length>0&&r===0&&i===0&&(p=be.folder);let m=l.join(" \xB7 ")||`${e.length} \u9879\u64CD\u4F5C`;return s?m=`\u6B63\u5728\u6267\u884C\uFF08${m}\uFF09`:u.length>0&&r===0&&i===0&&(m=`\u5DF2\u63A2\u7D22\uFF08${u.join(" \xB7 ")}\uFF09`),a>0&&(m+=` \xB7 ${a} \u9879\u5931\u8D25`),{icon:p,title:m,hasRunning:s}}function nf(e){for(let t of e){if(t.kind==="session"||t.kind==="turn_done")continue;let n=typeof t.item_id=="string"&&t.item_id?t.item_id:null;if(n&&Un.has(n)){let o=Un.get(n);Nr[o]=t,t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n)}else{let o=Nr.length;Nr.push(t),n&&(Un.set(n,o),t.kind==="command"&&typeof t.exit_code=="number"&&t.exit_code!==0&&ut.add(n))}}}function of(e){xe=e,lt=e.run_id,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Er=!0,Rr=0,hl=e.started_at?e.started_at*1e3:Date.now(),Array.isArray(e.events)&&(nf(e.events),ct=typeof e.latest_seq=="number"?e.latest_seq:ct)}function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){gl(),Ct==="panel"&&(Jo=window.setInterval(()=>{vl()},3e3))}async function pl() {
   if (!lt || ll) return;
   const seq = sfSeq;
   ll = true;
@@ -1106,7 +1125,7 @@ ${o.output}`:`$ ${o.command}`,f=i?`<pre class="step-output">${ie(_)}</pre>`:"";r
         ${p}${m}<span class="${y}">${ie(u.label)}</span>
       </button>
       ${f}
-    </div>`}if(e.kind==="file_change")return`<div class="file-row">${(e.changes||[]).map(i=>{let a=zy(i.path,n);return`<button class="file-link" data-open-file="${ie(i.path)}" title="\u6253\u5F00 ${ie(i.path)}">${Ty(i.kind)}<span>${ie(a)}</span></button>`}).join("")}</div>`;if(e.kind==="error"||e.kind==="log"){let o=String(e.message||e.text||"");return`<div class="log-error">${ie(o)}</div>`}return""}
+    </div>`}if(e.kind==="file_change")return`<div class="file-row">${(e.changes||[]).map(i=>{let a=zy(i.path,n);return`<button class="file-link" data-open-file="${ie(i.path)}" title="\u6253\u5F00 ${ie(i.path)}">${Ty(i.kind)}<span>${ie(a)}</span></button>`}).join("")}</div>`;if(isReconnectEvent(e))return`<div class="log-notice">${ie(String(e.message||""))}</div>`;if(e.kind==="error"||e.kind==="log"){let o=String(e.message||e.text||"");return`<div class="log-error">${ie(o)}</div>`}return""}
 
 function Oy(run) {
   const result = run.result;
