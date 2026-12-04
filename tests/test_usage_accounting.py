@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -592,7 +594,7 @@ assert.match(Py(failure, 0, "."), /log-error/);
             with self.subTest(exit_code=exit_code):
                 state = new_state(f"exit-{exit_code}")
                 proc = SimpleNamespace(
-                    returncode=exit_code, wait=lambda: None,
+                    pid=123, returncode=exit_code, wait=lambda: None,
                     stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)),
                 )
                 with patch.object(mcp_server.subprocess, "Popen", return_value=proc):
@@ -645,6 +647,514 @@ assert.match(Py(failure, 0, "."), /log-error/);
         self.assertEqual(saved["tokens_used"], 110)
         self.assertEqual(saved["usage_responses"][0][0], "latest")
         self.assertNotIn("usage_responses", manager.wait_run(state.run_id))
+
+
+    def assert_snapshot_parity(self):
+        for period in ("today", "7d", "30d", "all"):
+            for model in (None, "test", "OTHER", "unknown", "no-such-model"):
+                with self.subTest(period=period, model=model):
+                    options = dict(period=period, model_filter=model)
+                    self.assertEqual(json.dumps(self.stats(**options)), json.dumps(self.stats(**options, use_snapshot=False)))
+
+    def test_snapshot_active_transition_late_owner_and_legacy_parity(self):
+        self.rollout("active", -11, self.token(5, "active", "turn", "active-response", 10))
+        self.run_record("active", "active", -10, None, status="running")
+        owner = self.run_record(
+            "old-owner", None, 20, 30, 4, usage_accounting_version=worker.USAGE_ACCOUNTING_VERSION,
+            usage_accounting="responses", usage_responses=[["shared", self.at(23), usage(4)]],
+        )
+        worker.append_usage_ledger(self.data, worker.build_usage_record(owner, source="mcp"))
+        self.run_record("legacy", None, -86400 * 19, -86400 * 18, tokens_used=77, model="unknown")
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        self.assertIn("active", worker.load_usage_snapshot(self.data)["mutable_run_ids"])
+        self.assert_snapshot_parity()
+        self.run_record(
+            "late-owner", None, 1, 2, 4, model="other", usage_accounting="responses",
+            usage_accounting_version=worker.USAGE_ACCOUNTING_VERSION,
+            usage_responses=[["shared", self.at(1), usage(4)]],
+        )
+        final = self.run_record("active", "active", -10, 33, exit_code=0)
+        worker.append_usage_ledger(self.data, worker.build_usage_record(final, source="mcp"))
+        self.assert_snapshot_parity()
+        self.assertEqual(self.stats(model_filter="OTHER")["totals"]["total_tokens"], 44)
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        self.assert_snapshot_parity()
+        self.assertFalse(worker.refresh_usage_snapshot(self.data))
+
+    def test_snapshot_cold_start_and_resume_fork_only_sample_sealed_prefixes(self):
+        parent = self.rollout("parent", 1, self.token(3, "parent", "old", "old-response", 8))
+        with parent.open("ab") as stream:
+            stream.write((b'{"type":"other"}' + b" " * 1000 + b"\n") * 20)
+        final = self.run_record(
+            "old-run", "parent", 1, 4, 8, usage_accounting="responses",
+            usage_accounting_version=worker.USAGE_ACCOUNTING_VERSION,
+            usage_responses=[["old-response", self.at(3), usage(8)]],
+            project_id="old-project", project_path="/old/project",
+        )
+        worker.append_usage_ledger(self.data, worker.build_usage_record(final, source="mcp"))
+        ledger = self.data / worker.USAGE_LEDGER_FILENAME
+        with ledger.open("ab") as stream:
+            stream.write((b"{}" + b" " * 1000 + b"\n") * 20)
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        offset = parent.stat().st_size
+        ledger_offset = ledger.stat().st_size
+        summary = self.data / "runs" / "old-run" / "summary.json"
+        worker._read_usage_snapshot.cache_clear()
+        worker._read_usage_rollout.cache_clear()
+        worker._usage_rollout_index.cache_clear()
+        open_path = Path.open
+        scan_rollout = worker._scan_usage_rollout
+
+        reads = []
+        digest = worker._prefix_boundary_digest
+
+        def monitored_digest(stream, end):
+            sampled = 0
+
+            class MonitorBoundary:
+                seek = stream.seek
+
+                def read1(self, size):
+                    nonlocal sampled
+                    data = stream.read1(size)
+                    sampled += len(data)
+                    return data
+
+            value = digest(MonitorBoundary(), end)
+            reads.append((Path(stream.name), end, sampled))
+            self.assertLessEqual(sampled, 8192)
+            return value
+
+        def monitored_open(path, *args, **kwargs):
+            self.assertNotEqual(path, summary, "sealed summary was opened")
+            return open_path(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "open", monitored_open),
+            patch.object(worker, "_prefix_boundary_digest", monitored_digest),
+            patch.object(worker, "_scan_usage_rollout", side_effect=AssertionError("sealed rollout was parsed")),
+            patch.object(worker, "_usage_rollout_index", side_effect=AssertionError("unchanged rollout directory was enumerated")),
+        ):
+            manager = mcp_server.RunManager(self.data)
+            self.addCleanup(manager.shutdown)
+            self.assertEqual(manager._project_id_map, {"/old/project": "old-project"})
+            self.assertTotals(manager.get_usage_stats("today")["totals"], 8, 1)
+            self.assertEqual(worker.usage_rollouts(self.home, self.data).baseline("parent", self.at(4)), usage(8))
+        self.assertIn((parent, offset, 8192), reads)
+        self.assertIn((ledger, ledger_offset, 8192), reads)
+
+        with parent.open("a", encoding="utf-8") as stream:
+            for row in (self.event(7, "task_started", turn_id="new"),
+                        self.token(8, "parent", "new", "resumed-response", 3, 11)):
+                stream.write(json.dumps(row) + "\n")
+        resume = self.run_record("resume", "parent", 6, 10, resume_session_id="parent", resumed=True)
+        worker.append_usage_ledger(self.data, worker.build_usage_record(resume, source="mcp"))
+        self.rollout(
+            "fork", 11, self.event(12, "task_started", turn_id="fork-turn"),
+            self.token(13, "fork", "fork-turn", "old-response", 8, 8),
+            self.token(14, "fork", "fork-turn", "fork-response", 4, 12),
+            parent="parent", history_base={"thread_id": "parent", "end_byte_offset": offset},
+        )
+        self.run_record("fork", "fork", 11, 15, fork_from_session_id="parent")
+
+        def monitored_scan(stream, size, session_id, start=0, prefix=None):
+            if Path(stream.name) == parent:
+                self.assertEqual(start, offset, "sealed rollout prefix was parsed")
+            return scan_rollout(stream, size, session_id, start, prefix)
+
+        class MonitorLedger:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def readline(self, *args):
+                if self.stream.tell() < ledger_offset:
+                    raise AssertionError("sealed ledger prefix was read")
+                return self.stream.readline(*args)
+
+        def monitor_delta(path, *args, **kwargs):
+            self.assertNotEqual(path, summary)
+            stream = open_path(path, *args, **kwargs)
+            return MonitorLedger(stream) if path == ledger and args == ("rb",) else stream
+
+        with (
+            patch.object(Path, "open", monitor_delta),
+            patch.object(worker, "_scan_usage_rollout", monitored_scan),
+            patch.object(worker, "_prefix_boundary_digest", monitored_digest),
+        ):
+            self.assertEqual(worker.usage_rollouts(self.home, self.data).baseline("parent", self.at(9)), usage(11))
+            self.assertTotals(self.stats()["totals"], 15, 3)
+            self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        self.assert_snapshot_parity()
+        archived = self.home / "archived_sessions"
+        archived.mkdir()
+        moved = parent.rename(archived / parent.name)
+        with (
+            patch.object(Path, "open", monitored_open),
+            patch.object(worker, "_scan_usage_rollout", side_effect=AssertionError("archived rollout was parsed")),
+            patch.object(worker, "_prefix_boundary_digest", monitored_digest),
+        ):
+            self.assertEqual(worker.usage_rollouts(self.home, self.data).baseline("parent", self.at(9)), usage(11))
+        self.assertIn((moved, moved.stat().st_size, 8192), reads)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset is required")
+    def test_snapshot_timezone_rebins_responses_and_cumulative_steps(self):
+        old_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.rollout(
+                "midnight", -45, self.token(-10, "midnight", "turn", "before", 2, 3),
+                self.snapshot(15, 8, 5), self.token(16, "midnight", "turn", "after", 3, 8),
+            )
+            self.run_record("cross-midnight", "midnight", -45, 20)
+            self.run_record("20261203-000000-legacy", None, 0, 1, units=1)
+            legacy = self.data / "runs" / "20261203-000000-legacy" / "summary.json"
+            row = json.loads(legacy.read_text())
+            legacy.write_text(json.dumps({**row, "started_at": None, "finished_at": None}))
+            worker.refresh_usage_snapshot(self.data)
+            before = self.stats()["totals"]
+            self.assert_snapshot_parity()
+            os.environ["TZ"] = "Asia/Shanghai"
+            time.tzset()
+            self.assert_snapshot_parity()
+            self.assertNotEqual(self.stats()["totals"], before)
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+    def test_snapshot_invalid_fallback_external_ledger_edit_and_cli_rebuild(self):
+        row = self.run_record("legacy", None, 1, 3, units=2)
+        row = worker.build_usage_record(row, source="mcp")
+        worker.append_usage_ledger(self.data, row)
+        worker.refresh_usage_snapshot(self.data)
+        ledger = self.data / worker.USAGE_LEDGER_FILENAME
+        # An in-place rewrite that grows the same inode must invalidate the cursor.
+        ledger.write_bytes(worker._usage_ledger_line({**row, "usage": usage(700), "tokens_used": 7700}))
+        self.assert_snapshot_parity()
+        self.assertTotals(self.stats()["totals"], 700, 1)
+        snapshot = self.data / worker.USAGE_SNAPSHOT_FILENAME
+        snapshot.write_text('{"truncated":')
+        self.assert_snapshot_parity()
+        snapshot.unlink()
+        self.assert_snapshot_parity()
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        original = worker.load_usage_snapshot(self.data)
+        command = [sys.executable, "-B", str(Path(worker.__file__)), "stats", "--data-dir", str(self.data)]
+        for switch in ("--repair", "--rebuild-snapshot"):
+            result = subprocess.run([*command, switch], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["totals"]["total_tokens"], 7700)
+            newer = worker.load_usage_snapshot(self.data)
+            self.assertGreater(newer["created_at_utc"], original["created_at_utc"])
+            if switch == "--repair":
+                self.assertNotEqual(original["ledger"]["generation"], newer["ledger"]["generation"])
+            original = newer
+
+    def test_snapshot_version_and_failed_publish_leave_full_path_available(self):
+        self.run_record("one", None, 1, 3, 2)
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        snapshot = self.data / worker.USAGE_SNAPSHOT_FILENAME
+        before = snapshot.read_bytes()
+        with patch.object(worker.os, "fsync", side_effect=OSError("failed snapshot sync")):
+            with self.assertRaisesRegex(OSError, "failed snapshot sync"):
+                worker.refresh_usage_snapshot(self.data, rebuild=True)
+        self.assertEqual(snapshot.read_bytes(), before)
+        self.assertEqual(list(self.data.glob(".usage_snapshot.json-*")), [])
+        worker._read_usage_snapshot.cache_clear()
+        with patch.object(worker, "USAGE_SNAPSHOT_VERSION", worker.USAGE_SNAPSHOT_VERSION + 1):
+            self.assertIsNone(worker.load_usage_snapshot(self.data))
+            self.assert_snapshot_parity()
+        worker._read_usage_snapshot.cache_clear()
+
+    def test_snapshot_cross_process_publish_and_scheduled_idle_stop(self):
+        self.run_record("one", None, 1, 3, 2)
+        command = [sys.executable, "-B", str(Path(worker.__file__)), "stats",
+                   "--data-dir", str(self.data), "--snapshot"]
+        children = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        for child in children:
+            out, err = child.communicate(timeout=15)
+            self.assertEqual(child.returncode, 0, err)
+            self.assertEqual(json.loads(out)["totals"]["total_tokens"], 22)
+        snapshot = self.data / worker.USAGE_SNAPSHOT_FILENAME
+        before = snapshot.stat().st_mtime_ns
+        manager = mcp_server.RunManager(self.data)
+        self.addCleanup(manager.shutdown)
+        results = []
+        called = threading.Event()
+        refresh = worker.refresh_usage_snapshot
+
+        def capture_refresh(*args, **kwargs):
+            result = refresh(*args, **kwargs)
+            results.append(result)
+            called.set()
+            return result
+
+        with patch.dict(os.environ, {"CODEX_USAGE_SNAPSHOT_INTERVAL_SEC": "1"}), patch.object(
+            worker, "refresh_usage_snapshot", side_effect=capture_refresh,
+        ):
+            manager.start_usage_snapshots()
+            thread = manager._usage_snapshot_thread
+            manager.start_usage_snapshots()
+            self.assertIs(manager._usage_snapshot_thread, thread)
+            try:
+                self.assertTrue(called.wait(5))
+                self.assertEqual(results, [False])
+                self.assertEqual(snapshot.stat().st_mtime_ns, before)
+                called.clear()
+                self.run_record("two", None, 5, 7, 3)
+                self.assertTrue(called.wait(5))
+                self.assertEqual(results, [False, True])
+                self.assertNotEqual(snapshot.stat().st_mtime_ns, before)
+            finally:
+                manager.shutdown()
+            self.assertFalse(thread.is_alive())
+
+    def test_snapshot_detects_rollout_prefix_rewrite_with_unchanged_stamp_and_growth(self):
+        original = self.token(3, "s", "turn", "response", 2)
+        edited = self.token(3, "s", "turn", "response", 7)
+        path = self.rollout("s", 1, original)
+        self.run_record("one", "s", 1, None, status="running")
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        before = path.stat()
+        source = path.read_bytes()
+        rewritten = source.replace(json.dumps(original).encode(), json.dumps(edited).encode())
+        self.assertNotEqual(source, rewritten)
+        self.assertEqual(len(source), len(rewritten))
+        path.write_bytes(rewritten)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        fingerprint = worker._file_fingerprint
+
+        def use_windows_like_stamp(info):
+            if (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino):
+                return fingerprint(before)
+            return fingerprint(info)
+
+        with patch.object(worker, "_file_fingerprint", side_effect=use_windows_like_stamp):
+            self.assertTotals(self.stats()["totals"], 7, 1)
+
+        with path.open("ab") as stream:
+            stream.write((json.dumps(self.token(6, "s", "turn", "later", 3, 10)) + "\n").encode())
+        self.assert_snapshot_parity()
+        self.assertTotals(self.stats()["totals"], 10, 1)
+
+    def test_snapshot_ledger_boundary_rejects_rewrite_with_matching_append_witness(self):
+        ledger = self.data / worker.USAGE_LEDGER_FILENAME
+        old = dict(run_id="one", tokens_used=2, status="done")
+        self.assertTrue(worker.append_usage_ledger(self.data, old))
+        self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        checkpoint = worker.load_usage_snapshot(self.data)["ledger"]
+        ledger.write_bytes(worker._usage_ledger_line({**old, "tokens_used": 7}))
+        self.assertTrue(worker.append_usage_ledger(self.data, dict(run_id="two", tokens_used=3, status="done")))
+        witness = dict(fingerprint=worker._fingerprint(ledger), epoch=checkpoint["append_epoch"])
+        with patch.object(worker, "_ledger_append_stamp", return_value=witness):
+            _, rows = worker._usage_ledger_view(self.data, checkpoint)
+        self.assertEqual({rid: row["tokens_used"] for rid, row in rows.items()}, {"one": 7, "two": 3})
+
+    def test_late_worker_finalization_preserves_repaired_terminal_row(self):
+        rollout = self.rollout("late", 1, self.token(4, "late", "turn", "resp", 7))
+        stale = self.run_record("one", "late", 1, 9, 2)
+        initial = worker.build_usage_record(stale, source="mcp")
+        self.assertTrue(worker.append_usage_ledger(self.data, initial))
+        finalizing, release = threading.Event(), threading.Event()
+        outcomes = []
+
+        def finish_worker():
+            finalizing.set()
+            if release.wait(5):
+                (self.data / "runs" / "one" / "summary.json").write_text(json.dumps(stale))
+                outcomes.append(worker.append_usage_ledger(self.data, initial))
+
+        thread = threading.Thread(target=finish_worker)
+        thread.start()
+        try:
+            self.assertTrue(finalizing.wait(5))
+            self.assertEqual(worker.repair_usage(self.data)["ledger_rows_updated"], 1)
+            self.assertTrue(worker.refresh_usage_snapshot(self.data))
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        self.assertEqual(outcomes, [True])
+        rollout.unlink()
+        self.assertTotals(self.stats()["totals"], 7, 1)
+        self.assert_snapshot_parity()
+        self.assertEqual(worker.repair_usage(self.data)["ledger_rows_updated"], 0)
+
+    def test_scheduled_snapshot_skips_contended_locks_during_shutdown(self):
+        self.run_record("one", None, 1, 3, 2)
+        for filename in (".usage_snapshot.lock", ".usage_ledger.lock"):
+            with self.subTest(lock=filename):
+                manager = mcp_server.RunManager(self.data)
+                results = []
+                ticked = threading.Event()
+                refresh = worker.refresh_usage_snapshot
+
+                def refresh_and_notify(*args, **kwargs):
+                    result = refresh(*args, **kwargs)
+                    results.append(result)
+                    ticked.set()
+                    return result
+
+                with (
+                    patch.dict(os.environ, {"CODEX_USAGE_SNAPSHOT_INTERVAL_SEC": "1"}),
+                    patch.object(worker, "refresh_usage_snapshot", side_effect=refresh_and_notify),
+                ):
+                    try:
+                        with worker._usage_file_lock(self.data, filename):
+                            manager.start_usage_snapshots()
+                            self.assertTrue(ticked.wait(3), "snapshot tick blocked on a held lock")
+                            self.assertEqual(results, [False])
+                            manager.shutdown()
+                            self.assertFalse(manager._usage_snapshot_thread.is_alive())
+                    finally:
+                        manager.shutdown()
+
+    def test_prune_retains_directory_on_ledger_append_failure(self):
+        self.run_record("000-old", None, 1, 2, 1)
+        self.run_record("001-new", None, 4, 5, 1)
+        manager = mcp_server.RunManager(self.data)
+        self.addCleanup(manager.shutdown)
+        old = self.data / "runs" / "000-old"
+        for prune in (manager._init_runs_state, manager._prune_old_runs):
+            with self.subTest(prune=prune.__name__), patch.object(worker, "append_usage_ledger", return_value=False) as append:
+                prune(keep=1)
+                append.assert_called_once()
+                self.assertEqual(append.call_args.args[1]["run_id"], old.name)
+                self.assertTrue(old.is_dir())
+        manager._prune_old_runs(keep=1)
+        self.assertFalse(old.exists())
+        self.assertTrue((self.data / "runs" / "001-new").is_dir())
+
+    def test_cross_process_mcp_cancel_signals_owner_without_terminating_server(self):
+        owner = mcp_server.RunManager(self.data)
+        remote = mcp_server.RunManager(self.data)
+        self.addCleanup(owner.shutdown)
+        self.addCleanup(remote.shutdown)
+        state = mcp_server.RunState(
+            run_id="owned", cwd=str(self.root), mode="read-only", config_mode="isolated",
+            model="test", effort=None, prompt="test", process=SimpleNamespace(pid=45678),
+        )
+        owner._persist_state(state)
+        active = remote._load_persisted_state(state.run_id)
+        self.assertEqual(active["server_pid"], os.getpid())
+        self.assertEqual(active["pid"], 45678)
+        self.run_record("legacy", None, 1, None, status="running", source="mcp", pid=os.getpid())
+
+        with patch.object(worker, "terminate_pid") as terminate, patch.object(mcp_server.threading, "Timer"):
+            for run_id in (state.run_id, "legacy"):
+                persisted = remote._load_persisted_state(run_id)
+                self.assertEqual(remote._normalize_persisted_state(persisted)["status"], "running")
+                self.assertEqual(remote.cancel_run(run_id)["status"], "cancelled")
+                self.assertTrue((self.data / "runs" / run_id / ".cancelled").exists())
+            terminate.assert_not_called()
+        with state.lock:
+            self.assertTrue(owner._apply_cancel_marker(state))
+            self.assertEqual(state.status, "cancelled")
+
+
+class WaitTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.manager = mcp_server.RunManager(Path(temp.name))
+        self.addCleanup(self.manager.shutdown)
+        self.server = mcp_server.McpServer(self.manager)
+        self.state = mcp_server.RunState(
+            run_id="wait", cwd=temp.name, mode="read-only", config_mode="isolated",
+            model="test", effort=None, prompt="test", started_at=950, last_activity_mono=99,
+        )
+        self.manager._runs["wait"] = self.state
+        self.state.changed_files.append("changed.py")
+
+    def request(self, **args):
+        response = self.server.handle_request({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "wait_codex_task", "arguments": {"run_id": "wait", **args}},
+        })
+        return response.get("result", response.get("error"))
+
+    def test_wait_validation_and_progress_card(self):
+        self.manager._append_event(self.state, {"kind": "commentary", "text": "Checked data. " * 30 + "\nsecond line"})
+        with patch.dict(os.environ, {
+            "CODEX_WAIT_MAX_TIMEOUT": "150", "CODEX_WAIT_DEFAULT_TIMEOUT": "150",
+        }), patch.object(self.state.done_event, "wait", return_value=False) as wait, patch.object(
+            mcp_server.time, "monotonic", return_value=100,
+        ), patch.object(mcp_server.time, "time", return_value=1000), patch.object(
+            worker, "run_usage_updates", side_effect=AssertionError("timeout response reconciled usage"),
+        ):
+            for args, expected in (({}, 150), ({"timeout": None}, 150),
+                                   ({"timeout": 23}, 23), ({"timeout": 900}, 150)):
+                result = self.request(**args)
+                text = json.loads(result["content"][0]["text"])
+                structured = result["structuredContent"]
+                wait.assert_called_with(timeout=expected)
+                self.assertEqual(text["effective_timeout_sec"], expected)
+                self.assertTrue(text["wait_timed_out"])
+                self.assertFalse(result["isError"])
+                self.assertEqual(text["elapsed_sec"], 50)
+                self.assertEqual(text["idle_sec"], 1)
+                self.assertEqual(text["latest_seq"], 1)
+                self.assertEqual(text["event_count"], 1)
+                self.assertEqual(text["changed_files"], ["changed.py"])
+                self.assertEqual(text["last_event_summary"], ("Checked data. " * 30)[:120])
+                self.assertIn(text["suggested_next_wait_sec"], range(15, 151))
+                self.assertEqual({key: structured[key] for key in text}, text)
+            for bad in (0, -1, 2.5, True, "10", []):
+                result = self.request(timeout=bad)
+                self.assertEqual(result["code"], -32602)
+                self.assertIn("positive integer", result["message"])
+            with patch.dict(os.environ, {"CODEX_WAIT_MAX_TIMEOUT": "1200", "CODEX_WAIT_DEFAULT_TIMEOUT": "800"}):
+                self.assertEqual(self.request()["structuredContent"]["effective_timeout_sec"], 800)
+                self.assertEqual(self.request(timeout=1200)["structuredContent"]["effective_timeout_sec"], 900)
+                self.assertEqual(
+                    self.server.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"][1]
+                    ["inputSchema"]["properties"]["timeout"]["default"], 800,
+                )
+
+    def test_wait_external_uses_monotonic_remaining_and_rechecks_terminal(self):
+        self.manager._runs.clear()
+        active = dict(status="running", run_id="wait", pid=os.getpid(), started_at=990,
+                      last_activity_at=998, seq=3, events=[{"kind": "command", "status": "in_progress"}])
+        with patch.object(self.manager, "_load_persisted_state", return_value=active.copy()), patch.object(
+            mcp_server.time, "monotonic", side_effect=[10, 10.9, 11.0, 11.0],
+        ), patch.object(mcp_server.time, "time", return_value=1000), patch.object(
+            mcp_server.time, "sleep",
+        ) as sleep:
+            result = self.request(timeout=1)["structuredContent"]
+            self.assertAlmostEqual(sleep.call_args.args[0], 0.1)
+            self.assertEqual(result["waited_sec"], 1)
+            self.assertEqual(result["idle_sec"], 2)
+            self.assertEqual(result["last_event_summary"], "Command in progress")
+        with patch.object(self.manager, "_load_persisted_state", side_effect=[
+            active.copy(), {**active, "status": "done", "ok": True},
+        ]), patch.object(mcp_server.time, "monotonic", side_effect=[10, 10.9, 11]), patch.object(
+            mcp_server.time, "sleep",
+        ):
+            result = self.request(timeout=1)["structuredContent"]
+            self.assertEqual(result["status"], "done")
+            self.assertNotIn("wait_timed_out", result)
+
+    def test_wait_rechecks_live_terminal_after_event_wait(self):
+        def complete(**kwargs):
+            with self.state.lock:
+                self.state.status = "done"
+            return False
+
+        with patch.object(self.state.done_event, "wait", side_effect=complete):
+            result = self.request(timeout=1)["structuredContent"]
+            self.assertEqual(result["status"], "done")
+            self.assertNotIn("wait_timed_out", result)
 
 
 if __name__ == "__main__":

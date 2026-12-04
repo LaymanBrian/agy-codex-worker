@@ -25,7 +25,8 @@ Call `call_mcp_tool` directly with `ServerName: "codex-in-anti_codex_worker"`. N
   - Use an absolute `cwd` and pass the actual `conversation_id` from `<user_information>`. The title is optional. Omit `model` because server config controls it.
   - Use `mode: "read-only"` for work requiring no writes and `mode: "write"` for workspace writes.
   - Pass `effort: "medium"` for routine work and `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification. Omit `effort` only to use the configured default.
-- Call `wait_codex_task` with `{ run_id, timeout?: integer }` after starting a run. The default is 150 seconds per call. When `wait_timed_out: true` and `status: "running"`, wait again on the same `run_id`. Avoid duplicating or conflicting with active work.
+- Estimate task duration at dispatch and set `wait_codex_task({ run_id, timeout })` accordingly, up to 150s per Antigravity call. For multi-minute work, an available host `schedule` can defer one bounded check.
+- On `wait_timed_out: true` with `status: "running"`, use `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, `changed_files`, and `suggested_next_wait_sec` to choose the next wait on the same `run_id`. Silence during reasoning alone does not indicate a stall.
   - The inline card shows progress. Do not pair `update_focus` with either tool.
 - **Sessions.** Use separate sessions for distinct tasks. Reuse `session_id` for sequential follow-ups on the same task, without `worktree` or `fork_from_session_id`. When a completed, persisted `mode: "read-only"` audit or warmup loaded substantial context relevant to implementation, pass its ID as `fork_from_session_id` to one or more `mode: "write"` runs.
 

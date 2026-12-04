@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import platform
@@ -36,7 +37,8 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterable, Iterator, NamedTuple
+from stat import S_ISREG
+from typing import Any, BinaryIO, Iterable, Iterator, NamedTuple
 
 try:
     import tomllib  # Python 3.11+
@@ -51,6 +53,9 @@ DEFAULT_SCHEMA = (
     else SCRIPT_DIR / "handoff_schema.json"
 )
 USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
+USAGE_SNAPSHOT_FILENAME = "usage_snapshot.json"
+USAGE_SNAPSHOT_VERSION = 4
+USAGE_ROLLOUT_PARSER_VERSION = 1
 USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 USAGE_ACCOUNTING_VERSION = 2
 VERIFIED_USAGE = frozenset({"responses", "cumulative_delta"})
@@ -412,9 +417,14 @@ def cleanup_isolated_worktree(worktree_info: dict[str, str] | None) -> None:
             pass
 
 
-def atomic_write_json(target: Path, payload: Any, *, indent: int | None = None) -> None:
+def atomic_write_json(target: Path, payload: Any, *, indent: int | None = None, durable: bool = False) -> None:
     """Atomically write JSON via a collision-free temporary file in the same directory."""
-    _atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=indent))
+    text = json.dumps(payload, ensure_ascii=False, indent=indent)
+    if durable:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _replace_usage_ledger(target, text.encode("utf-8"), sync_directory=True)
+    else:
+        _atomic_write_text(target, text)
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -1273,7 +1283,7 @@ def run_codex(
     codex_home = usage_codex_home({"codex_home": env.get("CODEX_HOME")}, get_codex_home())
     start = time.monotonic()
     started_at = time.time()
-    rollouts = UsageRollouts(codex_home)
+    rollouts = usage_rollouts(codex_home, get_shared_runs_dir().parent)
     baseline_id = resume_session_id or fork_from_session_id
     baseline = rollouts.baseline(baseline_id, started_at) if baseline_id else None
     timed_out = False
@@ -1320,6 +1330,8 @@ def run_codex(
         nonlocal last_activity_at
         with timeout_lock:
             last_activity_at = time.monotonic()
+        if syncer is not None:
+            syncer.state["last_activity_at"] = time.time()
 
     watchdog_thread: threading.Thread | None = None
     if timeout and timeout > 0:
@@ -1363,11 +1375,13 @@ def run_codex(
                 if isinstance(event, dict):
                     etype = event.get("type")
                     observed_usage = stream_usage.observe(event)
+                    active = etype in PROGRESS_EVENTS or observed_usage
+                    if active:
+                        touch_activity()
                     if observed_usage and syncer is not None:
                         syncer.state.update(stream_usage.fields())
                         syncer.write()
-                    if etype in PROGRESS_EVENTS or observed_usage:
-                        touch_activity()
+                    if active:
                         if is_reconnect_error(stream_error):
                             stream_error = None
                             if syncer is not None:
@@ -1736,70 +1750,132 @@ class UsageStream:
         }
 
 
+def _prefix_boundary_digest(stream: BinaryIO, offset: int) -> str | None:
+    """Sample up to 4 KiB from each end of the committed prefix."""
+    first = min(offset, 4096)
+    tail = max(first, offset - 4096)
+    digest = hashlib.sha256()
+    for start, end in ((0, first), (tail, offset)):
+        stream.seek(start)
+        remaining = end - start
+        while remaining:
+            block = stream.read1(remaining)
+            if not block:
+                return None
+            digest.update(block)
+            remaining -= len(block)
+    return digest.hexdigest()
+
+
 @lru_cache(maxsize=192)
-def _read_usage_rollout(path: Path, mtime_ns: int, size: int, session_id: str) -> RolloutUsage | None:
-    """Read a fixed prefix so records appended during a scan are read on the next scan."""
-    turns: dict[str, float] = {}
-    responses: list[TurnResponse] = []
-    cumulative: list[tuple[float, int, dict[str, int], str | None]] = []
-    created_at = parent_id = parent_offset = None
+def _read_usage_rollout(
+    path: Path, stamp: tuple[int, ...], session_id: str, boundary: str | None = None,
+) -> RolloutUsage | None:
+    """Read a fixed prefix so appends during a scan are picked up next time."""
     with path.open("rb") as stream:
-        offset = 0
-        while offset < size:
-            line = stream.readline(size - offset)
-            if not line:
-                break
-            offset += len(line)
-            if not any(kind in line for kind in (
-                b'"session_meta"', b'"task_started"', b'"token_usage_record"', b'"token_count"',
-            )):
+        result, _, _ = _scan_usage_rollout(stream, stamp[2], session_id)
+    return result
+
+
+def _scan_usage_rollout(
+    stream: BinaryIO, size: int, session_id: str, offset: int = 0, prefix: RolloutUsage | None = None,
+) -> tuple[RolloutUsage | None, RolloutUsage | None, int]:
+    turns = dict(prefix.turns) if prefix else {}
+    responses = list(prefix.responses) if prefix else []
+    cumulative = list(prefix.cumulative) if prefix else []
+    created_at = prefix.created_at if prefix else None
+    parent_id = prefix.parent_id if prefix else None
+    parent_offset = prefix.parent_offset if prefix else None
+    provisional = None
+    committed = offset
+    stream.seek(offset)
+    while offset < size:
+        line = stream.readline(size - offset)
+        if not line:
+            break
+        offset += len(line)
+        if line.endswith(b"\n"):
+            committed = offset
+        else:
+            provisional = RolloutUsage(
+                created_at, parent_id, parent_offset, dict(turns), list(responses), list(cumulative)
+            )
+        if not any(kind in line for kind in (
+            b'"session_meta"', b'"task_started"', b'"token_usage_record"', b'"token_count"',
+        )):
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(event, dict) or not isinstance(payload := event.get("payload"), dict):
+            continue
+        timestamp = _rollout_timestamp(event.get("timestamp"))
+        if timestamp is None:
+            continue
+        kind = event.get("type")
+        usage = None
+        turn_id = payload.get("turn_id")
+        turn_id = turn_id if isinstance(turn_id, str) else None
+        if kind == "session_meta":
+            if (payload.get("id") or payload.get("session_id")) != session_id:
+                return None, None, 0
+            created_at = _rollout_timestamp(payload.get("timestamp")) or timestamp
+            history = payload.get("history_base")
+            history = history if isinstance(history, dict) else {}
+            parent = payload.get("forked_from_id") or history.get("thread_id")
+            parent_id = parent if isinstance(parent, str) else None
+            end_offset = history.get("end_byte_offset")
+            parent_offset = end_offset if type(end_offset) is int and end_offset > 0 else None
+        elif kind == "token_usage_record":
+            owner = payload.get("thread_id") or payload.get("session_id")
+            if owner != session_id:
                 continue
-            try:
-                event = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if not isinstance(event, dict) or not isinstance(payload := event.get("payload"), dict):
-                continue
-            timestamp = _rollout_timestamp(event.get("timestamp"))
-            if timestamp is None:
-                continue
-            kind = event.get("type")
-            usage = None
-            turn_id = payload.get("turn_id")
-            turn_id = turn_id if isinstance(turn_id, str) else None
-            if kind == "session_meta":
-                if (payload.get("id") or payload.get("session_id")) != session_id:
-                    return None
-                created_at = _rollout_timestamp(payload.get("timestamp")) or timestamp
-                history = payload.get("history_base")
-                history = history if isinstance(history, dict) else {}
-                parent = payload.get("forked_from_id") or history.get("thread_id")
-                parent_id = parent if isinstance(parent, str) else None
-                end_offset = history.get("end_byte_offset")
-                parent_offset = end_offset if type(end_offset) is int and end_offset > 0 else None
-            elif kind == "token_usage_record":
-                owner = payload.get("thread_id") or payload.get("session_id")
-                if owner != session_id:
-                    continue
-                response_id = payload.get("response_id")
-                response_usage = normalize_usage(payload.get("usage"))
-                if isinstance(response_id, str) and response_id and response_usage is not None:
-                    responses.append(TurnResponse(
-                        turn_id,
-                        UsageResponse(response_id, timestamp, response_usage),
-                        normalize_usage(payload.get("turn_token_usage")),
-                    ))
-                usage = normalize_usage(payload.get("thread_token_usage"))
-            elif kind == "event_msg":
-                if payload.get("type") == "task_started" and isinstance(payload.get("turn_id"), str):
-                    turns.setdefault(payload["turn_id"], timestamp)
-                if payload.get("type") == "token_count" and isinstance(info := payload.get("info"), dict):
-                    usage = normalize_usage(info.get("total_token_usage"))
-            if usage is not None:
-                cumulative.append((timestamp, offset, usage, turn_id))
+            response_id = payload.get("response_id")
+            response_usage = normalize_usage(payload.get("usage"))
+            if isinstance(response_id, str) and response_id and response_usage is not None:
+                responses.append(TurnResponse(
+                    turn_id,
+                    UsageResponse(response_id, timestamp, response_usage),
+                    normalize_usage(payload.get("turn_token_usage")),
+                ))
+            usage = normalize_usage(payload.get("thread_token_usage"))
+        elif kind == "event_msg":
+            if payload.get("type") == "task_started" and isinstance(payload.get("turn_id"), str):
+                turns.setdefault(payload["turn_id"], timestamp)
+            if payload.get("type") == "token_count" and isinstance(info := payload.get("info"), dict):
+                usage = normalize_usage(info.get("total_token_usage"))
+        if usage is not None:
+            cumulative.append((timestamp, offset, usage, turn_id))
     if created_at is None:
+        return None, None, 0
+    result = RolloutUsage(created_at, parent_id, parent_offset, turns, responses, cumulative)
+    checkpoint = provisional or result
+    return result, checkpoint if checkpoint.created_at is not None else None, committed
+
+
+def _decode_rollout(raw: list[Any]) -> RolloutUsage:
+    created, parent, parent_offset, turns, responses, cumulative = raw
+    return RolloutUsage(
+        created, parent, parent_offset, turns,
+        [TurnResponse(turn, UsageResponse(*response), sample) for turn, response, sample in responses],
+        cumulative,
+    )
+
+
+def _file_fingerprint(stat: os.stat_result) -> list[int]:
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _fingerprint(path: Path) -> list[int] | None:
+    try:
+        return _file_fingerprint(path.stat())
+    except OSError:
         return None
-    return RolloutUsage(created_at, parent_id, parent_offset, turns, responses, cumulative)
+
+
+def _same_or_grown(before: list[int] | None, after: list[int] | None) -> bool:
+    return bool(before and after and (before == after or (before[:2] == after[:2] and before[2] < after[2])))
 
 
 def _rollout_index_stamp(directory: Path) -> int:
@@ -1864,30 +1940,102 @@ def _missing_usage_steps(
 class UsageRollouts:
     """Attribute response usage to the Codex invocation that produced it."""
 
-    def __init__(self, codex_home: Path):
+    def __init__(self, codex_home: Path, cache: dict[str, Any] | None = None):
         self.codex_home = codex_home
         self.paths: dict[str, list[Path]] | None = None
+        self.cache = cache
+        self.cached_home = cache.setdefault(str(codex_home), {"sessions": {}}) if cache is not None else None
+        self.entries = self.cached_home["sessions"] if self.cached_home is not None else None
+        self.loaded: dict[str, RolloutUsage | None] = {}
+
+    def _paths_for(self, session_id: str) -> list[Path]:
+        if self.paths is not None:
+            return self.paths.get(session_id, [])
+        sessions = self.codex_home / "sessions"
+        archived = self.codex_home / "archived_sessions"
+        if self.cached_home is None:
+            today = datetime.now().date()
+            recent = [sessions / day.strftime("%Y/%m/%d") for day in (today, today - timedelta(days=1))]
+            stamp = tuple(map(_rollout_index_stamp, (sessions, archived, *recent)))
+            self.paths = _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
+        else:
+            index = self.cached_home.get("index", {})
+            directories = index.get("directories")
+            if directories and all(_fingerprint(Path(path)) == stamp for path, stamp in directories.items()):
+                self.paths = {sid: list(map(Path, paths)) for sid, paths in index["paths"].items()}
+            else:
+                directories = {}
+                for root in (sessions, archived):
+                    directories[str(root)] = _fingerprint(root)
+                    for path, dirs, _ in os.walk(root):
+                        for child in dirs:
+                            directory = Path(path) / child
+                            if not directory.is_symlink():
+                                directories[str(directory)] = _fingerprint(directory)
+                stamp = tuple(value[3] if value else 0 for value in directories.values())
+                self.paths = _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
+                self.cached_home["index"] = {
+                    "directories": directories,
+                    "paths": {sid: list(map(str, paths)) for sid, paths in self.paths.items()},
+                }
+        return self.paths.get(session_id, [])
 
     def get(self, session_id: object) -> RolloutUsage | None:
         if not isinstance(session_id, str) or not session_id:
             return None
-        if self.paths is None:
-            sessions = self.codex_home / "sessions"
-            recent = [
-                sessions / day.strftime("%Y/%m/%d")
-                for day in (datetime.now().date(), datetime.now().date() - timedelta(days=1))
-            ]
-            stamp = tuple(map(_rollout_index_stamp, (sessions, self.codex_home / "archived_sessions", *recent)))
-            self.paths = _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
-        for path in self.paths.get(session_id, []):
+        if self.entries is None:
+            for path in self._paths_for(session_id):
+                try:
+                    stamp = _file_fingerprint(path.stat())
+                    boundary = None
+                    if os.name == "nt":
+                        with path.open("rb") as stream:
+                            boundary = _prefix_boundary_digest(stream, stamp[2])
+                    rollout = _read_usage_rollout(path, tuple(stamp), session_id, boundary)
+                except OSError:
+                    continue
+                if rollout is not None:
+                    return rollout
+            return None
+
+        if session_id in self.loaded:
+            return self.loaded[session_id]
+        saved = self.entries.get(session_id, {})
+        result = None
+        # Keep the same candidate ordering as the full parser, including after archive moves.
+        for path in self._paths_for(session_id):
             try:
-                stat = path.stat()
-                rollout = _read_usage_rollout(path, stat.st_mtime_ns, stat.st_size, session_id)
+                with path.open("rb") as stream:
+                    stamp = _file_fingerprint(os.fstat(stream.fileno()))
+                    previous = saved.get("fingerprint")
+                    moved = bool(previous and saved.get("path") != str(path) and previous[:4] == stamp[:4])
+                    offset, prefix, boundary = 0, None, None
+                    if moved or _same_or_grown(previous, stamp):
+                        old_offset = saved["offset"]
+                        boundary = _prefix_boundary_digest(stream, old_offset)
+                        if boundary is not None and boundary == saved.get("boundary"):
+                            offset, prefix = old_offset, _decode_rollout(saved["usage"])
+                    if prefix is not None and stamp[2] == offset:
+                        result, checkpoint, committed = prefix, prefix, offset
+                    else:
+                        result, checkpoint, committed = _scan_usage_rollout(stream, stamp[2], session_id, offset, prefix)
+                    if checkpoint is not None and (prefix is None or committed != offset):
+                        boundary = _prefix_boundary_digest(stream, committed)
             except OSError:
                 continue
-            if rollout is not None:
-                return rollout
-        return None
+            if result is not None:
+                if checkpoint is not None and boundary is not None:
+                    self.entries[session_id] = dict(
+                        path=str(path), fingerprint=stamp, offset=committed, boundary=boundary,
+                        usage=saved["usage"] if prefix is not None and committed == offset else checkpoint,
+                    )
+                else:
+                    self.entries.pop(session_id, None)
+                break
+        else:
+            self.entries.pop(session_id, None)
+        self.loaded[session_id] = result
+        return result
 
     def baseline(self, session_id: object, before: float) -> dict[str, int] | None:
         rollout = self.get(session_id)
@@ -2099,25 +2247,42 @@ def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any
     }
 
 
+def _usage_ledger_lock(data_dir: Path, *, blocking: bool = True) -> Any:
+    return _usage_file_lock(data_dir, ".usage_ledger.lock", blocking=blocking)
+
+
 @contextmanager
-def _usage_ledger_lock(data_dir: Path) -> Iterator[None]:
-    """Serialize repair and appends across worker processes."""
+def _usage_file_lock(data_dir: Path, name: str, *, blocking: bool = True) -> Iterator[bool]:
     data_dir.mkdir(parents=True, exist_ok=True)
-    with (data_dir / ".usage_ledger.lock").open("a+b") as lock:
+    with (data_dir / name).open("a+b") as lock:
         if sys.platform == "win32":
             import msvcrt
 
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
             try:
-                yield
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(lock.fileno(), mode, 1)
+            except OSError as exc:
+                if blocking or exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                yield False
+                return
+            try:
+                yield True
             finally:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(lock, mode)
+            except OSError as exc:
+                if blocking or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                yield False
+                return
+            yield True
 
 
 def _usage_ledger_line(record: dict[str, Any]) -> bytes:
@@ -2132,13 +2297,36 @@ def _read_ledger_row(line: bytes) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) and isinstance(raw.get("run_id"), str) and raw["run_id"] else None
 
 
-def append_usage_ledger(data_dir: Path, record: dict[str, Any]) -> None:
+def _prefer_ledger_row(current: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    current_repaired = current.get("status") in TERMINAL_STATUSES and current.get("usage_repaired")
+    candidate_repaired = candidate.get("status") in TERMINAL_STATUSES and candidate.get("usage_repaired")
+    return not current_repaired or bool(candidate_repaired)
+
+
+def _ledger_append_stamp(data_dir: Path) -> dict[str, Any]:
+    try:
+        stamp = json.loads((data_dir / ".usage_ledger.append").read_bytes())
+        return stamp if isinstance(stamp, dict) else {}
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return {}
+
+
+def _mark_ledger_append(data_dir: Path, stamp: list[int], epoch: str | None = None) -> str:
+    epoch = epoch or uuid.uuid4().hex
+    atomic_write_json(data_dir / ".usage_ledger.append", {"fingerprint": stamp, "epoch": epoch}, durable=True)
+    return epoch
+
+
+def append_usage_ledger(data_dir: Path, record: dict[str, Any]) -> bool:
     """Append a compact record without racing the ledger's atomic replacement."""
     if not record.get("run_id"):
-        return
+        return False
     try:
         with _usage_ledger_lock(data_dir), (data_dir / USAGE_LEDGER_FILENAME).open("a+b", buffering=0) as ledger:
             size = ledger.seek(0, os.SEEK_END)
+            before = _file_fingerprint(os.fstat(ledger.fileno()))
+            witness = _ledger_append_stamp(data_dir)
+            track_append = bool(witness) or (data_dir / USAGE_SNAPSHOT_FILENAME).exists()
             payload = _usage_ledger_line(record)
             if size:
                 ledger.seek(-1, os.SEEK_END)
@@ -2147,14 +2335,44 @@ def append_usage_ledger(data_dir: Path, record: dict[str, Any]) -> None:
             try:
                 if ledger.write(payload) != len(payload):
                     raise OSError("Incomplete write to the usage ledger")
+                os.fsync(ledger.fileno())
+                if not size:
+                    _fsync_directory(data_dir)
             except OSError:
                 ledger.truncate(size)
                 raise
+            if track_append:
+                try:
+                    epoch = witness.get("epoch") if witness.get("fingerprint") == before else None
+                    _mark_ledger_append(data_dir, _file_fingerprint(os.fstat(ledger.fileno())), epoch)
+                except OSError:
+                    # A missing witness causes a full ledger replay. The row is already durable.
+                    pass
     except OSError:
-        pass
+        return False
+    return True
 
 
-def _replace_usage_ledger(target: Path, content: bytes) -> None:
+def _fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EACCES):
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EBADF):
+            raise
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _stage_usage_write(target: Path, content: bytes) -> Iterator[Path]:
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}-", delete=False) as stream:
@@ -2163,10 +2381,36 @@ def _replace_usage_ledger(target: Path, content: bytes) -> None:
                 raise OSError(f"Incomplete write to {target.name}")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, target)
+        yield tmp_path
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def _publish_usage_file(staged: Path, target: Path, *, sync_directory: bool = False) -> None:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            move = ctypes.windll.kernel32.MoveFileExW
+        except (AttributeError, OSError):
+            pass
+        else:
+            move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+            move.restype = wintypes.BOOL
+            replace_existing, write_through = 0x1, 0x8
+            if not move(str(staged), str(target), replace_existing | write_through):
+                raise ctypes.WinError()
+            return
+    os.replace(staged, target)
+    if sync_directory:
+        _fsync_directory(target.parent)
+
+
+def _replace_usage_ledger(target: Path, content: bytes, *, sync_directory: bool = False) -> None:
+    with _stage_usage_write(target, content) as staged:
+        _publish_usage_file(staged, target, sync_directory=sync_directory)
 
 
 def _parse_record_timestamp(record: dict[str, Any]) -> float | None:
@@ -2185,6 +2429,8 @@ def _parse_record_timestamp(record: dict[str, Any]) -> float | None:
 
 
 def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    if records and "bucket_counts" in records[0]:
+        return _aggregate_usage_buckets(records)
     runs = 0
     done_runs = 0
     error_runs = 0
@@ -2233,83 +2479,200 @@ def _aggregate_usage_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(tok, int) and not isinstance(tok, bool):
                 unattributed_tokens += tok
 
-    uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
-    cache_hit_rate = (
-        round((cached_input_tokens / input_tokens) * 100, 2) if input_tokens > 0 else None
-    )
+    counts = {
+        "runs": runs, "done_runs": done_runs, "error_runs": error_runs, "cancelled_runs": cancelled_runs,
+        "running_runs": running_runs, "input_tokens": input_tokens, "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens, "reasoning_output_tokens": reasoning_output_tokens,
+        "unattributed_tokens": unattributed_tokens, "unverified_runs": unverified_runs,
+    }
+    return _usage_totals(counts, duration_sec)
+
+
+USAGE_COUNT_FIELDS = (
+    "runs", "done_runs", "error_runs", "cancelled_runs", "running_runs", "input_tokens",
+    "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "unattributed_tokens", "unverified_runs",
+)
+
+
+def _usage_totals(counts: dict[str, int], duration_sec: float) -> dict[str, Any]:
+    input_tokens = counts["input_tokens"]
+    cached = counts["cached_input_tokens"]
+    output_tokens = counts["output_tokens"]
     return {
-        "runs": runs,
-        "done_runs": done_runs,
-        "error_runs": error_runs,
-        "cancelled_runs": cancelled_runs,
-        "running_runs": running_runs,
+        "runs": counts["runs"],
+        "done_runs": counts["done_runs"],
+        "error_runs": counts["error_runs"],
+        "cancelled_runs": counts["cancelled_runs"],
+        "running_runs": counts["running_runs"],
         "duration_sec": round(duration_sec, 2),
         "input_tokens": input_tokens,
-        "cached_input_tokens": cached_input_tokens,
-        "uncached_input_tokens": uncached_input_tokens,
+        "cached_input_tokens": cached,
+        "uncached_input_tokens": max(0, input_tokens - cached),
         "output_tokens": output_tokens,
-        "reasoning_output_tokens": reasoning_output_tokens,
+        "reasoning_output_tokens": counts["reasoning_output_tokens"],
         "total_tokens": input_tokens + output_tokens,
-        "unattributed_tokens": unattributed_tokens,
-        "unverified_runs": unverified_runs,
-        "cache_hit_rate": cache_hit_rate,
+        "unattributed_tokens": counts["unattributed_tokens"],
+        "unverified_runs": counts["unverified_runs"],
+        "cache_hit_rate": round((cached / input_tokens) * 100, 2) if input_tokens > 0 else None,
     }
 
 
-def _load_usage_records(
-    data_dir: Path, live_records: list[dict[str, Any]] | None = None
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    ledger: dict[str, dict[str, Any]] = {}
-    ledger_path = data_dir / USAGE_LEDGER_FILENAME
-    if ledger_path.is_file():
-        try:
-            for line in ledger_path.read_bytes().splitlines():
-                if (raw := _read_ledger_row(line)) is not None:
-                    rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                    ledger[rec["run_id"]] = rec
-        except OSError:
-            pass
+def _aggregate_usage_buckets(records: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = dict.fromkeys(USAGE_COUNT_FIELDS, 0)
+    durations = []
+    for rec in records:
+        for key, count in rec["bucket_counts"].items():
+            counts[key] += count
+        durations.extend(rec["ordered_durations"])
+    # Reproduce the full path's floating-point accumulation order, even on Python
+    # versions where sum() uses a different floating-point algorithm.
+    duration = 0.0
+    for _, value in sorted(durations):
+        duration += value
+    return _usage_totals(counts, duration)
 
-    by_run_id = dict(ledger)
-    runs_dir = data_dir / "runs"
-    if runs_dir.is_dir():
-        try:
-            for child in runs_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                summary_file = child / "summary.json"
-                state_file = summary_file if summary_file.is_file() else (child / "state.json")
-                if not state_file.is_file():
-                    continue
+
+def _usage_disk_manifest(data_dir: Path) -> dict[str, list[Any]]:
+    entries = {}
+    try:
+        for child in (data_dir / "runs").iterdir():
+            if not child.is_dir():
+                continue
+            for name in ("summary.json", "state.json"):
                 try:
-                    raw = json.loads(state_file.read_text(encoding="utf-8"))
-                except Exception:
+                    info = (child / name).stat()
+                except OSError:
                     continue
-                if isinstance(raw, dict):
-                    raw.setdefault("run_id", child.name)
-                    rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                    existing = by_run_id.get(rec["run_id"])
-                    if existing is not None and existing.get("status") in TERMINAL_STATUSES:
-                        # Older ledger rows omit session IDs needed to find their rollouts.
-                        rec.update(existing)
-                    by_run_id[rec["run_id"]] = rec
-        except OSError:
-            pass
+                if S_ISREG(info.st_mode):
+                    entries[child.name] = [name, _file_fingerprint(info)]
+                    break
+    except OSError:
+        pass
+    return entries
 
-    if live_records:
-        for raw in live_records:
-            if isinstance(raw, dict) and raw.get("run_id"):
-                rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                saved = by_run_id.get(rec["run_id"], {})
-                if saved.get("status") in TERMINAL_STATUSES and (
-                    saved.get("usage_repaired")
-                    or (saved.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION
-                        and rec.get("usage_accounting_version") != USAGE_ACCOUNTING_VERSION)
+
+def _usage_disk_records(
+    data_dir: Path, manifest: dict[str, list[Any]], previous: dict[str, Any],
+) -> dict[str, Any]:
+    entries = {}
+    for run_id, (name, stamp) in manifest.items():
+        old = previous.get(run_id, {})
+        if old.get("name") == name and old.get("fingerprint") == stamp:
+            entries[run_id] = old
+            continue
+        path = data_dir / "runs" / run_id / name
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                raw = json.load(stream)
+                actual = _file_fingerprint(os.fstat(stream.fileno()))
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            continue
+        if isinstance(raw, dict):
+            raw.setdefault("run_id", run_id)
+            summary = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+            summary.update({key: raw[key] for key in ("pid", "server_pid", "project_path", "project_id", "cwd") if key in raw})
+            entries[run_id] = dict(name=name, fingerprint=actual, summary=summary)
+    return entries
+
+
+def _merge_usage_sources(
+    ledger: dict[str, dict[str, Any]], disk: dict[str, Any], live_records: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    by_run_id = {rid: dict(row) for rid, row in ledger.items()}
+    for entry in disk.values():
+        raw = entry["summary"]
+        rec = dict(raw)
+        for field in ("pid", "server_pid", "project_path", "project_id", "cwd"):
+            rec.pop(field, None)
+        existing = by_run_id.get(rec["run_id"])
+        if existing is not None and existing.get("status") in TERMINAL_STATUSES:
+            # Older ledger rows omit session IDs needed to find their rollouts.
+            rec.update(existing)
+        by_run_id[rec["run_id"]] = rec
+    for raw in live_records or ():
+        if not isinstance(raw, dict) or not raw.get("run_id"):
+            continue
+        rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+        saved = by_run_id.get(rec["run_id"], {})
+        if saved.get("status") in TERMINAL_STATUSES and (
+            saved.get("usage_repaired")
+            or (saved.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION
+                and rec.get("usage_accounting_version") != USAGE_ACCOUNTING_VERSION)
+        ):
+            by_run_id[rec["run_id"]] = {**rec, **saved}
+        else:
+            by_run_id[rec["run_id"]] = {**saved, **rec}
+    return by_run_id
+
+
+def _ledger_generation(data_dir: Path) -> str | None:
+    try:
+        return (data_dir / ".usage_ledger.generation").read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return None
+
+
+def _usage_ledger_view(data_dir: Path, previous: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    path = data_dir / USAGE_LEDGER_FILENAME
+    generation = _ledger_generation(data_dir)
+    offset = 0
+    rows = {}
+    pending = None
+    append_epoch = None
+    boundary = None
+    stamp = _fingerprint(path)
+    if stamp is not None:
+        try:
+            with path.open("rb") as stream:
+                stamp = _file_fingerprint(os.fstat(stream.fileno()))
+                witness = _ledger_append_stamp(data_dir) if previous else {}
+                if witness.get("fingerprint") == stamp:
+                    append_epoch = witness.get("epoch")
+                if previous.get("generation") == generation and (
+                    previous.get("fingerprint") == stamp
+                    or (append_epoch is not None and previous.get("append_epoch") == append_epoch
+                        and _same_or_grown(previous.get("fingerprint"), stamp))
                 ):
-                    by_run_id[rec["run_id"]] = {**rec, **saved}
-                else:
-                    by_run_id[rec["run_id"]] = {**saved, **rec}
-    return ledger, by_run_id
+                    old_offset = previous["offset"]
+                    boundary = _prefix_boundary_digest(stream, old_offset)
+                    if boundary is not None and boundary == previous.get("boundary"):
+                        offset = old_offset
+                        rows = dict(previous["rows"])
+                    else:
+                        boundary = None
+                start = offset
+                stream.seek(offset)
+                end = stamp[2]
+                while offset < end:
+                    line = stream.readline(end - offset)
+                    if not line:
+                        break
+                    raw = _read_ledger_row(line)
+                    if raw is not None and _prefer_ledger_row(rows.get(raw["run_id"], {}), raw):
+                        row = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+                    else:
+                        row = None
+                    if not line.endswith(b"\n"):
+                        pending = row
+                        break
+                    offset += len(line)
+                    if row is not None:
+                        rows[row["run_id"]] = row
+                if start != offset or boundary is None:
+                    boundary = _prefix_boundary_digest(stream, offset)
+        except OSError:
+            stamp, offset, rows, pending, boundary = None, 0, {}, None, None
+    committed = dict(generation=generation, fingerprint=stamp, offset=offset,
+                     rows=rows, append_epoch=append_epoch, boundary=boundary)
+    return committed, {**rows, pending["run_id"]: pending} if pending is not None else rows
+
+
+def _load_usage_records(
+    data_dir: Path, live_records: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    _, ledger = _usage_ledger_view(data_dir, {})
+    disk = _usage_disk_records(data_dir, _usage_disk_manifest(data_dir), {})
+    return ledger, _merge_usage_sources(ledger, disk, live_records)
 
 
 def usage_codex_home(run: dict[str, Any], default: Path) -> Path:
@@ -2360,7 +2723,7 @@ def _reconcile_usage_records(
             after = bisect_right(starts, start)
             next_start = starts[after] if after < len(starts) else float("inf")
             if home not in homes:
-                homes[home] = UsageRollouts(home)
+                homes[home] = UsageRollouts(home, rollouts.cache)
             run.update(homes[home].account(
                 run, next_start=next_start, other_turns=frozenset(other_turns), overlapping=overlapping,
             ))
@@ -2368,17 +2731,24 @@ def _reconcile_usage_records(
 
 def run_usage_updates(run: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
     default = get_codex_home()
+    snapshot = load_usage_snapshot(data_dir or get_shared_runs_dir().parent)
+    cache = _copy_rollout_cache(snapshot) if snapshot else None
     if data_dir is None or not run.get("run_id"):
-        return UsageRollouts(usage_codex_home(run, default)).account(run)
-    _, records = _load_usage_records(data_dir)
+        return UsageRollouts(usage_codex_home(run, default), cache).account(run)
+    if snapshot:
+        _, ledger = _usage_ledger_view(data_dir, snapshot["ledger"])
+        disk = _usage_disk_records(data_dir, _usage_disk_manifest(data_dir), snapshot["disk"])
+        records = _merge_usage_sources(ledger, disk, None)
+    else:
+        _, records = _load_usage_records(data_dir)
     run_id = run["run_id"]
     records[run_id] = dict(run)
-    _reconcile_usage_records(records, UsageRollouts(default), only_run_id=run_id)
+    _reconcile_usage_records(records, UsageRollouts(default, cache), only_run_id=run_id)
     return {key: value for key, value in records[run_id].items() if key not in run or value != run[key]}
 
 
 def _dated_usage_records(
-    records: Iterable[dict[str, Any]],
+    records: Iterable[dict[str, Any]], response_owners: dict[str, str] | None = None,
 ) -> Iterator[tuple[date | None, dict[str, Any]]]:
     """Place usage by response day and count each run once, on its start day."""
     seen: set[str] = set()
@@ -2396,6 +2766,8 @@ def _dated_usage_records(
                 continue
             response_id, timestamp, raw_usage = item
             if not isinstance(response_id, str) or response_id in seen:
+                continue
+            if response_owners is not None and response_owners.get(response_id) != run["run_id"]:
                 continue
             if not isinstance(timestamp, (int, float)) or (usage := normalize_usage(raw_usage)) is None:
                 continue
@@ -2426,6 +2798,15 @@ def _dated_usage_records(
 
 def repair_usage(data_dir: Path, *, codex_home: Path | None = None) -> dict[str, int]:
     """Atomically rewrite corrected terminal rows and refresh their persisted summaries."""
+    with _usage_file_lock(data_dir, ".usage_snapshot.lock"), _usage_ledger_lock(data_dir):
+        if (data_dir / USAGE_SNAPSHOT_FILENAME).exists():
+            # Publish invalidation before either the ledger or the run files can change.
+            _replace_usage_ledger(data_dir / ".usage_ledger.generation", uuid.uuid4().hex.encode("ascii"),
+                                  sync_directory=True)
+        return _repair_usage_locked(data_dir, codex_home)
+
+
+def _repair_usage_locked(data_dir: Path, codex_home: Path | None) -> dict[str, int]:
     ledger, records = _load_usage_records(data_dir)
     _reconcile_usage_records(records, UsageRollouts(codex_home or get_codex_home()), repair=True)
     result = {"ledger_rows_updated": 0, "run_files_updated": 0, "unverified_runs": 0}
@@ -2441,33 +2822,29 @@ def repair_usage(data_dir: Path, *, codex_home: Path | None = None) -> dict[str,
             corrections[run_id] = {**rec, "usage_repaired": True}
     if corrections:
         path = data_dir / USAGE_LEDGER_FILENAME
-        with _usage_ledger_lock(data_dir):
-            previous = path.read_bytes() if path.exists() else b""
-            lines = previous.splitlines(keepends=True)
-            latest = {}
-            for index, line in enumerate(lines):
-                if (raw := _read_ledger_row(line)) is not None:
+        previous = path.read_bytes() if path.exists() else b""
+        lines = previous.splitlines(keepends=True)
+        latest = {}
+        for index, line in enumerate(lines):
+            if (raw := _read_ledger_row(line)) is not None:
+                existing = latest.get(raw["run_id"])
+                if existing is None or _prefer_ledger_row(existing[1], raw):
                     latest[raw["run_id"]] = (index, raw)
-            for run_id, corrected in corrections.items():
-                if entry := latest.get(run_id):
-                    index, raw = entry
-                    current = build_usage_record(raw, source="mcp")
-                    if current != ledger.get(run_id):
-                        # A newer writer finished while its rollout was being scanned.
-                        terminal.pop(run_id, None)
-                        continue
-                    lines[index] = _usage_ledger_line({**raw, **corrected})
-                else:
-                    if lines and not lines[-1].endswith(b"\n"):
-                        lines[-1] += b"\n"
-                    lines.append(_usage_ledger_line(corrected))
-                terminal[run_id] = corrected
-                result["ledger_rows_updated"] += 1
-            if result["ledger_rows_updated"]:
-                backup = path.with_suffix(".jsonl.bak")
-                if previous and not backup.exists():
-                    _replace_usage_ledger(backup, previous)
-                _replace_usage_ledger(path, b"".join(lines))
+        for run_id, corrected in corrections.items():
+            if entry := latest.get(run_id):
+                index, raw = entry
+                lines[index] = _usage_ledger_line({**raw, **corrected})
+            else:
+                if lines and not lines[-1].endswith(b"\n"):
+                    lines[-1] += b"\n"
+                lines.append(_usage_ledger_line(corrected))
+            terminal[run_id] = corrected
+            result["ledger_rows_updated"] += 1
+        if result["ledger_rows_updated"]:
+            backup = path.with_suffix(".jsonl.bak")
+            if previous and not backup.exists():
+                _replace_usage_ledger(backup, previous)
+            _replace_usage_ledger(path, b"".join(lines))
     for run_id, rec in terminal.items():
         if Path(run_id).name != run_id or run_id in (".", ".."):
             continue
@@ -2490,9 +2867,314 @@ def repair_usage(data_dir: Path, *, codex_home: Path | None = None) -> dict[str,
             if rec["status"] == "done" and is_reconnect_error(updated.get("error")):
                 updated["error"] = None
             if updated != original:
-                atomic_write_json(target, updated)
+                atomic_write_json(target, updated, durable=True)
                 result["run_files_updated"] += 1
     return result
+
+
+def _timezone_identity() -> dict[str, Any]:
+    # Local dates depend on historical rules, not only on today's UTC offset.
+    tz_key = os.environ.get("TZ")
+    if tz_key:
+        zone = Path(tz_key.lstrip(":"))
+        if not zone.is_absolute():
+            zone = Path(os.environ.get("TZDIR") or "/usr/share/zoneinfo") / zone
+    else:
+        zone = Path("/etc/localtime")
+    samples = []
+    for year in (1970, 2000, 2020, 2030, 2050):
+        for month in (1, 4, 7, 10):
+            local = datetime(year, month, 15, 12).astimezone()
+            samples.append([local.tzname(), local.utcoffset().total_seconds()])
+    return dict(tz_key=tz_key, rules=_fingerprint(zone), samples=samples)
+
+
+def _snapshot_bytes(value: dict[str, Any]) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+@lru_cache(maxsize=4)
+def _read_usage_snapshot(path: Path, stamp: tuple[int, ...]) -> dict[str, Any] | None:
+    try:
+        snapshot = json.loads(path.read_bytes())
+        checksum = snapshot.pop("checksum")
+        if checksum != hashlib.sha256(_snapshot_bytes(snapshot)).hexdigest():
+            return None
+        if (
+            snapshot["snapshot_version"] != USAGE_SNAPSHOT_VERSION
+            or snapshot["accounting_version"] != USAGE_ACCOUNTING_VERSION
+            or snapshot["parser_version"] != USAGE_ROLLOUT_PARSER_VERSION
+            or snapshot["data_dir"] != str(path.parent)
+        ):
+            return None
+        return snapshot
+    except (OSError, ValueError, UnicodeError, TypeError, AttributeError, KeyError, RecursionError):
+        return None
+
+
+def load_usage_snapshot(data_dir: Path) -> dict[str, Any] | None:
+    path = data_dir.resolve() / USAGE_SNAPSHOT_FILENAME
+    stamp = _fingerprint(path)
+    snapshot = _read_usage_snapshot(path, tuple(stamp)) if stamp else None
+    if snapshot and snapshot["ledger"]["generation"] == _ledger_generation(path.parent):
+        return snapshot
+    return None
+
+
+def _copy_rollout_cache(snapshot: dict[str, Any]) -> dict[str, Any]:
+    return {home: {**entry, "sessions": dict(entry["sessions"])} for home, entry in snapshot["rollouts"].items()}
+
+
+def usage_rollouts(codex_home: Path, data_dir: Path) -> UsageRollouts:
+    snapshot = load_usage_snapshot(data_dir)
+    return UsageRollouts(codex_home, _copy_rollout_cache(snapshot) if snapshot else None)
+
+
+def _response_candidates(run: dict[str, Any]) -> set[str]:
+    responses = run.get("usage_responses")
+    if not isinstance(responses, list) and not isinstance(run.get("usage_steps"), list):
+        return set()
+    ids = set()
+    for item in responses or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        response_id, timestamp, usage = item
+        if not isinstance(response_id, str) or not isinstance(timestamp, (int, float)) or normalize_usage(usage) is None:
+            continue
+        try:
+            datetime.fromtimestamp(timestamp)
+        except (ValueError, OverflowError, OSError):
+            continue
+        ids.add(response_id)
+    return ids
+
+
+def _dated_usage_view(
+    records: dict[str, Any], previous: dict[str, Any], timezone_matches: bool,
+    default_home: Path,
+) -> dict[str, Any]:
+    old_records = previous.get("runs_by_id", {}) if timezone_matches else {}
+    candidates = dict(previous.get("response_candidates", {})) if old_records else {}
+    owners = dict(previous.get("response_owners", {})) if old_records else {}
+    dated = dict(previous.get("dated", {})) if old_records else {}
+    order = sorted(records, key=lambda rid: _parse_record_timestamp(records[rid]) or 0)
+    rank = {run_id: index for index, run_id in enumerate(order)}
+    dirty = {rid for rid, rec in records.items() if old_records.get(rid) != rec}
+    removed = old_records.keys() - records.keys()
+    touched: dict[str, set[str]] = {}
+    for rid in dirty | removed:
+        old_ids = _response_candidates(old_records.get(rid, {}))
+        new_ids = _response_candidates(records.get(rid, {}))
+        for response_id in old_ids ^ new_ids:
+            related = touched.setdefault(response_id, set(candidates.get(response_id, ())))
+            if response_id in new_ids:
+                related.add(rid)
+            else:
+                related.discard(rid)
+        for response_id in old_ids & new_ids:
+            touched.setdefault(response_id, set(candidates.get(response_id, ())))
+
+    # A source reordering can break start-time ties without changing any record.
+    old_order = previous.get("order", ()) if old_records else ()
+    if [rid for rid in old_order if rid in rank] != [rid for rid in order if rid in old_records]:
+        for response_id, related in candidates.items():
+            if len(related) > 1:
+                touched.setdefault(response_id, set(related))
+    for response_id, related in touched.items():
+        old_owner = owners.get(response_id)
+        if related:
+            candidates[response_id] = sorted(related, key=rank.__getitem__)
+            new_owner = candidates[response_id][0]
+            owners[response_id] = new_owner
+        else:
+            candidates.pop(response_id, None)
+            owners.pop(response_id, None)
+            new_owner = None
+        if old_owner != new_owner:
+            dirty.update(rid for rid in (old_owner, new_owner) if rid in records)
+
+    buckets = {day: dict(models) for day, models in previous.get("buckets", {}).items()} if old_records else {}
+    touched_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def apply_row(run_id: str, day: str | None, row: dict[str, Any], sign: int) -> None:
+        day_key, model = day or "", row["model"]
+        key = day_key, model
+        if key not in touched_buckets:
+            current = buckets.get(day_key, {}).get(model)
+            touched_buckets[key] = {
+                "row_count": current["row_count"] if current else 0,
+                "counts": dict(current["counts"]) if current else dict.fromkeys(USAGE_COUNT_FIELDS, 0),
+                "durations": dict(current["durations"]) if current else {},
+            }
+        bucket = touched_buckets[key]
+        totals = _aggregate_usage_records([row])
+        bucket["row_count"] += sign
+        for field in USAGE_COUNT_FIELDS:
+            bucket["counts"][field] += sign * totals[field]
+        duration = row.get("duration_sec")
+        if sign < 0:
+            bucket["durations"].pop(run_id, None)
+        elif isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            bucket["durations"][run_id] = float(duration)
+
+    for rid in removed | dirty:
+        for day, row in dated.pop(rid, ()):
+            apply_row(rid, day, row, -1)
+    for rid in dirty:
+        dated[rid] = []
+        for day, row in _dated_usage_records([records[rid]], owners):
+            compact = {
+                key: row[key] for key in (
+                    "model", "status", "count_run", "usage_accounting", "duration_sec",
+                    "usage", "tokens_used", "usage_unattributed",
+                ) if key in row
+            }
+            day_key = day.isoformat() if day is not None else None
+            dated[rid].append([day_key, compact])
+            apply_row(rid, day_key, compact, 1)
+    for (day, model), bucket in touched_buckets.items():
+        if bucket["row_count"]:
+            buckets.setdefault(day, {})[model] = bucket
+        elif day in buckets:
+            buckets[day].pop(model, None)
+            if not buckets[day]:
+                del buckets[day]
+    return dict(runs_by_id=records, order=order, response_candidates=candidates,
+                response_owners=owners, dated=dated, buckets=buckets, default_codex_home=str(default_home))
+
+
+def _iter_dated_view(view: dict[str, Any]) -> Iterator[tuple[date | None, dict[str, Any]]]:
+    rank = {rid: i for i, rid in enumerate(view["order"])}
+    for day, models in view["buckets"].items():
+        local_day = date.fromisoformat(day) if day else None
+        for model, bucket in models.items():
+            yield local_day, {
+                "model": model, "bucket_counts": bucket["counts"],
+                "ordered_durations": [(rank[rid], duration) for rid, duration in bucket["durations"].items()],
+            }
+
+
+def _incremental_usage_view(
+    previous: dict[str, Any], default_home: Path,
+    ledger: dict[str, Any], disk: dict[str, Any], live_records: list[dict[str, Any]] | None = None,
+    *, checkpoint: bool = False,
+) -> dict[str, Any]:
+    timezone = _timezone_identity()
+    records = _merge_usage_sources(ledger, disk, live_records)
+    mutable = {
+        rid for rid, row in records.items()
+        if not _has_final_usage(row) or not _has_final_usage(ledger.get(rid, {}))
+        or row["status"] != ledger[rid]["status"]
+        or (rid in disk and disk[rid]["summary"].get("status") != row["status"])
+    }
+    cache = _copy_rollout_cache(previous) if previous else {}
+    rollouts = UsageRollouts(default_home, cache)
+    _reconcile_usage_records(records, rollouts)
+    if checkpoint:
+        # Verified rows normally skip rollout reads. Capture their session baselines
+        # once so a subsequent resume or fork can seek past the checkpoint.
+        homes = {default_home: rollouts}
+        for record in records.values():
+            if record.get("ephemeral"):
+                continue
+            home = usage_codex_home(record, default_home)
+            if home not in homes:
+                homes[home] = UsageRollouts(home, cache)
+            reader = homes[home]
+            for session in (record.get("session_id") or record.get("resume_session_id"),
+                            record.get("fork_from_session_id")):
+                seen = set()
+                while session and session not in seen:
+                    seen.add(session)
+                    parsed = reader.get(session)
+                    session = parsed.parent_id if parsed else None
+
+    view = _dated_usage_view(records, previous, timezone == previous.get("timezone"), default_home)
+    view.update(timezone=timezone, mutable_run_ids=sorted(mutable), rollouts=cache,
+                codex_homes=sorted(set(cache) | {str(default_home)}))
+    return view
+
+
+def refresh_usage_snapshot(
+    data_dir: Path, *, rebuild: bool = False, codex_home: Path | None = None,
+    stop: threading.Event | None = None,
+) -> bool:
+    """Publish one validated checkpoint. Return whether the file was replaced."""
+    for _ in range(3):
+        written = _refresh_usage_snapshot(data_dir.resolve(), rebuild, codex_home, stop)
+        if written is not None:
+            return written
+    if stop is not None:
+        return False
+    raise OSError("Usage sources changed during snapshot publication. Retry the snapshot.")
+
+
+def _refresh_usage_snapshot(
+    data_dir: Path, rebuild: bool, codex_home: Path | None, stop: threading.Event | None,
+) -> bool | None:
+    if stop is not None and stop.is_set():
+        return False
+    blocking = stop is None
+    with _usage_file_lock(data_dir, ".usage_snapshot.lock", blocking=blocking) as acquired:
+        if not acquired or (stop is not None and stop.is_set()):
+            return False
+        previous = {} if rebuild else (load_usage_snapshot(data_dir) or {})
+        with _usage_ledger_lock(data_dir, blocking=blocking) as acquired:
+            if not acquired or (stop is not None and stop.is_set()):
+                return False
+            ledger_state, ledger = _usage_ledger_view(data_dir, previous.get("ledger", {}))
+            if ledger_state["fingerprint"] is not None and ledger_state["append_epoch"] is None:
+                witness = _ledger_append_stamp(data_dir)
+                if witness.get("fingerprint") == ledger_state["fingerprint"] and witness.get("epoch"):
+                    ledger_state["append_epoch"] = witness["epoch"]
+                else:
+                    ledger_state["append_epoch"] = _mark_ledger_append(data_dir, ledger_state["fingerprint"])
+            manifest = _usage_disk_manifest(data_dir)
+        disk = _usage_disk_records(data_dir, manifest, previous.get("disk", {}))
+        snapshot = _incremental_usage_view(
+            previous, codex_home or get_codex_home(), ledger, disk, checkpoint=True,
+        )
+        snapshot.update(
+            snapshot_version=USAGE_SNAPSHOT_VERSION, accounting_version=USAGE_ACCOUNTING_VERSION,
+            parser_version=USAGE_ROLLOUT_PARSER_VERSION, data_dir=str(data_dir), ledger=ledger_state, disk=disk,
+        )
+        if not rebuild and snapshot == {k: v for k, v in previous.items() if k != "created_at_utc"}:
+            return False
+        snapshot["created_at_utc"] = time.time()
+        checksum = hashlib.sha256(_snapshot_bytes(snapshot)).hexdigest()
+        content = _snapshot_bytes({**snapshot, "checksum": checksum})
+        target = data_dir / USAGE_SNAPSHOT_FILENAME
+        if stop is not None and stop.is_set():
+            return False
+        with _stage_usage_write(target, content) as staged, _usage_ledger_lock(data_dir, blocking=blocking) as acquired:
+            if not acquired or (stop is not None and stop.is_set()):
+                return False
+            if _ledger_generation(data_dir) != ledger_state["generation"]:
+                return None
+            ledger_path = data_dir / USAGE_LEDGER_FILENAME
+            current = _fingerprint(ledger_path)
+            saved = ledger_state["fingerprint"]
+            if current != saved:
+                witness = _ledger_append_stamp(data_dir)
+                if (not _same_or_grown(saved, current) or witness.get("fingerprint") != current
+                        or witness.get("epoch") != ledger_state["append_epoch"]):
+                    return None
+            if ledger_state["offset"]:
+                try:
+                    with ledger_path.open("rb") as stream:
+                        if _prefix_boundary_digest(stream, ledger_state["offset"]) != ledger_state["boundary"]:
+                            return None
+                except OSError:
+                    return None
+            mutable = set(snapshot["mutable_run_ids"])
+            for rid, entry in disk.items():
+                if entry["summary"]["run_id"] in mutable:
+                    continue
+                path = data_dir / "runs" / rid / entry["name"]
+                if _fingerprint(path) != entry["fingerprint"]:
+                    return None
+            _publish_usage_file(staged, target, sync_directory=True)
+        return True
 
 
 def collect_usage_stats(
@@ -2502,12 +3184,22 @@ def collect_usage_stats(
     model_filter: str | None = None,
     live_records: list[dict[str, Any]] | None = None,
     codex_home: Path | None = None,
+    use_snapshot: bool = True,
 ) -> dict[str, Any]:
     """Aggregate reconciled usage from the ledger, disk, and live runs."""
     if period not in ("all", "today", "7d", "30d"):
         raise ValueError("'period' must be one of: all, today, 7d, 30d.")
-    _, by_run_id = _load_usage_records(data_dir, live_records)
-    _reconcile_usage_records(by_run_id, UsageRollouts(codex_home or get_codex_home()))
+    default_home = codex_home or get_codex_home()
+    snapshot = load_usage_snapshot(data_dir) if use_snapshot else None
+    if snapshot:
+        _, ledger = _usage_ledger_view(data_dir, snapshot["ledger"])
+        disk = _usage_disk_records(data_dir, _usage_disk_manifest(data_dir), snapshot["disk"])
+        view = _incremental_usage_view(snapshot, default_home, ledger, disk, live_records)
+        dated_records = _iter_dated_view(view)
+    else:
+        _, by_run_id = _load_usage_records(data_dir, live_records)
+        _reconcile_usage_records(by_run_id, UsageRollouts(default_home))
+        dated_records = _dated_usage_records(by_run_id.values())
 
     normalized_filter = (
         model_filter.strip()
@@ -2530,7 +3222,7 @@ def collect_usage_stats(
     model_groups: dict[str, list[dict[str, Any]]] = {}
     day_groups: dict[str, list[dict[str, Any]]] = {}
     heatmap_groups: dict[date, list[dict[str, Any]]] = {}
-    for day, rec in _dated_usage_records(by_run_id.values()):
+    for day, rec in dated_records:
         model = str(rec.get("model") or "unknown").strip()
         if normalized_filter is not None and model.lower() != normalized_filter.lower():
             continue
@@ -3687,6 +4379,10 @@ def main() -> int:
         help="Persist corrections from retained rollouts before printing statistics.",
     )
 
+    snapshots = p_stats.add_mutually_exclusive_group()
+    snapshots.add_argument("--snapshot", action="store_true", help="Refresh the durable usage snapshot.")
+    snapshots.add_argument("--rebuild-snapshot", action="store_true", help="Rebuild the snapshot from source data.")
+
     p_check_upd = subparsers.add_parser(
         "check-update", help="Check GitHub for newer commits of codex-worker."
     )
@@ -3721,6 +4417,8 @@ def main() -> int:
         )
         if args.repair:
             print(json.dumps(repair_usage(data_dir), ensure_ascii=False), file=sys.stderr)
+        if args.repair or args.snapshot or args.rebuild_snapshot:
+            refresh_usage_snapshot(data_dir, rebuild=args.repair or args.rebuild_snapshot)
         stats = collect_usage_stats(data_dir, period=args.period, model_filter=args.model)
         if args.table:
             print(format_usage_report(stats))

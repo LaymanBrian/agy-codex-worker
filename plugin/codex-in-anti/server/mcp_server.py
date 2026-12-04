@@ -11,9 +11,11 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import atexit
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -24,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +46,50 @@ MAX_DIFF_LINES = 120
 MAX_DIFF_CHARS = 4500
 DIFF_TIMEOUT_SEC = 1.5
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _wait_limits() -> tuple[int, int]:
+    maximum = min(900, max(1, _env_int("CODEX_WAIT_MAX_TIMEOUT", 150)))
+    default = min(maximum, max(1, _env_int("CODEX_WAIT_DEFAULT_TIMEOUT", 150)))
+    return default, maximum
+
+
+class InvalidWaitTimeout(ValueError):
+    pass
+
+
+WAIT_PROGRESS_FIELDS = (
+    "elapsed_sec", "waited_sec", "effective_timeout_sec", "latest_seq", "event_count",
+    "idle_sec", "last_event_summary", "suggested_next_wait_sec",
+)
+
+
+def _last_event_summary(event: dict[str, Any] | None) -> str | None:
+    if not event:
+        return None
+    kind = event.get("kind")
+    if kind == "command":
+        # Command arguments and output can contain credentials.
+        status = event.get("status")
+        return {"in_progress": "Command in progress", "completed": "Command completed",
+                "failed": "Command failed"}.get(status, "Command activity")
+    if kind == "file_change":
+        return "File change"
+    if kind == "commentary":
+        msg = str(event.get("text") or "").splitlines()
+        line = "".join(c if c.isprintable() else " " for c in (msg[0] if msg else "")).strip()
+        if re.search(r"(?i)token|credential|password|secret|bearer|api[-_ ]?key|\bsk-|\bgh[pousr]_|://[^ ]+@", line):
+            return "Worker commentary"
+        return line[:120] or "Worker commentary"
+    return {"session": "Session started", "turn_done": "Turn completed",
+            "error": "Worker reported an error", "reconnect": "Worker reconnecting",
+            "log": "Worker log updated"}.get(kind, "Worker event")
 
 def load_codex_run_module() -> Any:
     """Import `codex_run.py` from sibling server directory or source repo."""
@@ -76,18 +123,30 @@ is_structured_handoff_text = codex_run.is_structured_handoff_text
 
 def _is_pid_alive(pid: int | None) -> bool:
     """Return True if a process ID appears to be alive on the host OS."""
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or pid <= 0:
         return False
     if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        wait = kernel32.WaitForSingleObject
+        wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        wait.restype = wintypes.DWORD
+        close = kernel32.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        synchronize, access_denied, wait_timeout = 0x00100000, 5, 258
+        handle = open_process(synchronize, False, pid)
+        if not handle:
+            return kernel32.GetLastError() == access_denied
         try:
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True
+            return wait(handle, 0) == wait_timeout
+        finally:
+            close(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -97,6 +156,13 @@ def _is_pid_alive(pid: int | None) -> bool:
         return False
     except OSError:
         return False
+
+
+def _run_owner_alive(summary: dict[str, Any]) -> bool:
+    if summary.get("source") == "cli":
+        return _is_pid_alive(summary.get("pid"))
+    # Older MCP summaries stored the server PID in the worker PID field.
+    return _is_pid_alive(summary.get("server_pid", summary.get("pid")))
 
 
 def _has_conversation_api_env() -> bool:
@@ -252,11 +318,13 @@ class RunState:
     events: list[dict[str, Any]] = field(default_factory=list)
     seq: int = 0
     last_agent_message: str = ""
+    last_activity_mono: float = field(default_factory=time.monotonic, repr=False)
+    last_activity_at: float = field(default_factory=time.time)
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def to_summary_dict(self) -> dict[str, Any]:
+    def to_summary_dict(self, *, include_usage_details: bool = True) -> dict[str, Any]:
         elapsed = (
             self.duration_sec
             if self.duration_sec is not None
@@ -267,6 +335,8 @@ class RunState:
             "source": "mcp",
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
             "status": self.status,
+            "server_pid": os.getpid(),
+            "pid": self.process.pid if self.process is not None and self.status == "running" else None,
             "cwd": self.cwd,
             "project_name": self.project_name,
             "project_path": self.project_path,
@@ -281,6 +351,7 @@ class RunState:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_sec": elapsed,
+            "last_activity_at": self.last_activity_at,
             "duration_sec": self.duration_sec,
             "exit_code": self.exit_code,
             "session_id": self.session_id,
@@ -290,9 +361,8 @@ class RunState:
             "fork_from_session_id": self.fork_from_session_id,
             "tokens_used": None,
             "usage": None,
-            "usage_baseline": self.usage_baseline,
-            **self.usage_stream.fields(),
-            **self.usage_result,
+            **({"usage_baseline": self.usage_baseline, **self.usage_stream.fields(), **self.usage_result}
+               if include_usage_details else {}),
             "changed_files": list(self.changed_files),
             "worktree": self.worktree,
             "result": self.result,
@@ -445,11 +515,35 @@ class RunManager:
         self._lock = threading.RLock()
         self._cache_lock = threading.Lock()
         self._update_lock = threading.Lock()
+        self._usage_snapshot_thread: threading.Thread | None = None
         self._init_runs_state()
+
+    def start_usage_snapshots(self) -> None:
+        interval = _env_int("CODEX_USAGE_SNAPSHOT_INTERVAL_SEC", 1800)
+        if interval <= 0:
+            return
+
+        def refresh_periodically() -> None:
+            while not self._shutting_down.wait(min(interval, threading.TIMEOUT_MAX)):
+                try:
+                    codex_run.refresh_usage_snapshot(self.data_dir, stop=self._shutting_down)
+                except (OSError, ValueError) as exc:
+                    print(f"Usage snapshot refresh failed: {exc}", file=sys.stderr)
+
+        with self._cache_lock:
+            if self._shutting_down.is_set() or self._usage_snapshot_thread is not None:
+                return
+            self._usage_snapshot_thread = threading.Thread(
+                target=refresh_periodically, name="usage-snapshot", daemon=True,
+            )
+            self._usage_snapshot_thread.start()
 
     def shutdown(self) -> None:
         with self._cache_lock:
             self._shutting_down.set()
+            snapshot_thread = self._usage_snapshot_thread
+        if snapshot_thread is not None:
+            snapshot_thread.join(timeout=2.0)
         self._conversation_pool.shutdown(wait=True, cancel_futures=True)
 
     def _get_codex_bin(self) -> str:
@@ -514,9 +608,19 @@ class RunManager:
         except OSError:
             return
 
+        snapshot = codex_run.load_usage_snapshot(self.data_dir)
+        snapshot_disk = snapshot["disk"] if snapshot else {}
+        mutable = set(snapshot["mutable_run_ids"]) if snapshot else set()
         for idx, child in enumerate(dirs):
             run_id = child.name
-            summary = self._load_persisted_summary(run_id)
+            entry = snapshot_disk.get(run_id)
+            if (
+                entry and run_id not in mutable and entry["name"] == "summary.json"
+                and codex_run._fingerprint(self._summary_path(run_id)) == entry["fingerprint"]
+            ):
+                summary = dict(entry["summary"])
+            else:
+                summary = self._load_persisted_summary(run_id)
             if not isinstance(summary, dict):
                 if idx >= keep:
                     shutil.rmtree(child, ignore_errors=True)
@@ -524,10 +628,7 @@ class RunManager:
 
             if summary.get("status") == "running":
                 source = str(summary.get("source") or "mcp")
-                raw_pid = summary.get("pid")
-                pid = raw_pid if isinstance(raw_pid, int) else None
-                alive = _is_pid_alive(pid) if pid is not None else False
-                if not alive:
+                if not _run_owner_alive(summary):
                     started = summary.get("started_at")
                     elapsed = summary.get("elapsed_sec")
                     if isinstance(started, (int, float)) and isinstance(elapsed, (int, float)):
@@ -582,15 +683,16 @@ class RunManager:
                         self._project_id_map.setdefault(ppath, pid)
 
             if idx >= keep:
-                if summary.get("status") == "running" and _is_pid_alive(summary.get("pid")):
+                if summary.get("status") == "running" and _run_owner_alive(summary):
                     continue
                 summary.setdefault("run_id", run_id)
-                codex_run.append_usage_ledger(
+                if not codex_run.append_usage_ledger(
                     self.data_dir,
                     codex_run.build_usage_record(
                         summary, source=str(summary.get("source") or "mcp")
                     ),
-                )
+                ):
+                    continue
                 shutil.rmtree(child, ignore_errors=True)
                 with self._cache_lock:
                     self._summary_cache.pop(run_id, None)
@@ -821,17 +923,18 @@ class RunManager:
                 if (
                     persisted is not None
                     and persisted.get("status") == "running"
-                    and _is_pid_alive(persisted.get("pid"))
+                    and _run_owner_alive(persisted)
                 ):
                     continue
                 if persisted is not None:
                     persisted.setdefault("run_id", child.name)
-                    codex_run.append_usage_ledger(
+                    if not codex_run.append_usage_ledger(
                         self.data_dir,
                         codex_run.build_usage_record(
                             persisted, source=str(persisted.get("source") or "mcp")
                         ),
-                    )
+                    ):
+                        continue
                 shutil.rmtree(child, ignore_errors=True)
                 with self._cache_lock:
                     self._summary_cache.pop(child.name, None)
@@ -1095,6 +1198,15 @@ class RunManager:
         event_payload.setdefault("ts", round(time.time() - state.started_at, 2))
         state.events.append(event_payload)
 
+    def _apply_cancel_marker(self, state: RunState) -> bool:
+        # The owner process handles cancellation of its worker and process group.
+        if state.status != "running" or not (self.runs_dir / state.run_id / ".cancelled").is_file():
+            return False
+        state.status = "cancelled"
+        state.error = "Cancelled by user."
+        self._append_event(state, {"kind": "error", "message": state.error})
+        return True
+
     def _execute_worker(
         self,
         state: RunState,
@@ -1112,12 +1224,13 @@ class RunManager:
         timed_out = False
         log_lines: list[str] = []
         baseline_id = state.resume_session_id or state.fork_from_session_id
-        baseline = codex_run.UsageRollouts(codex_home).baseline(baseline_id, state.started_at) if baseline_id else None
+        baseline = codex_run.usage_rollouts(codex_home, self.data_dir).baseline(baseline_id, state.started_at) if baseline_id else None
 
         with state.lock:
             state.codex_home = str(codex_home)
             state.ephemeral = "--ephemeral" in cmd
             state.usage_baseline = baseline
+            self._apply_cancel_marker(state)
             if state.status == "cancelled":
                 state.finished_at = time.time()
                 state.duration_sec = round(state.finished_at - state.started_at, 2)
@@ -1155,6 +1268,7 @@ class RunManager:
 
         with state.lock:
             state.process = proc
+            self._apply_cancel_marker(state)
             already_cancelled = state.status == "cancelled"
 
         if already_cancelled:
@@ -1168,32 +1282,27 @@ class RunManager:
             startup_kill_timer.daemon = True
             startup_kill_timer.start()
 
-        timeout_lock = threading.Lock()
-        last_activity_at = time.monotonic()
         stop_watchdog = threading.Event()
+        with state.lock:
+            state.last_activity_mono = time.monotonic()
+            state.last_activity_at = time.time()
 
-        def touch_activity() -> None:
-            nonlocal last_activity_at
-            with timeout_lock:
-                last_activity_at = time.monotonic()
+        def _watchdog() -> None:
+            nonlocal timed_out
+            while not stop_watchdog.is_set():
+                with state.lock:
+                    cancelled = self._apply_cancel_marker(state)
+                    remaining = state.last_activity_mono + timeout - time.monotonic() if timeout > 0 else float("inf")
+                if cancelled or remaining <= 0:
+                    timed_out = not cancelled
+                    codex_run.terminate_process_group(proc)
+                    if not stop_watchdog.wait(5.0) and proc.poll() is None:
+                        codex_run.kill_process_group(proc)
+                    return
+                stop_watchdog.wait(min(remaining, 1.0))
 
-        watchdog_thread: threading.Thread | None = None
-        if timeout > 0:
-            def _watchdog() -> None:
-                nonlocal timed_out
-                while not stop_watchdog.is_set():
-                    with timeout_lock:
-                        remaining = (last_activity_at + timeout) - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        codex_run.terminate_process_group(proc)
-                        if not stop_watchdog.wait(5.0) and proc.poll() is None:
-                            codex_run.kill_process_group(proc)
-                        return
-                    stop_watchdog.wait(min(remaining, 1.0))
-
-            watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
-            watchdog_thread.start()
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
 
         prompt_writer = (
             codex_run.feed_codex_prompt(proc, stdin_prompt) if stdin_prompt is not None else None
@@ -1212,8 +1321,6 @@ class RunManager:
                     except json.JSONDecodeError:
                         evt = None
                     if isinstance(evt, dict):
-                        if evt.get("type") in codex_run.PROGRESS_EVENTS:
-                            touch_activity()
                         self._handle_json_event(state, evt)
                         continue
 
@@ -1243,8 +1350,7 @@ class RunManager:
             stop_watchdog.set()
             if proc.stdout is not None:
                 proc.stdout.close()
-            if watchdog_thread is not None:
-                watchdog_thread.join(timeout=2.0)
+            watchdog_thread.join(timeout=2.0)
             if prompt_writer is not None:
                 prompt_writer.join(timeout=2.0)
 
@@ -1276,6 +1382,7 @@ class RunManager:
                 state.model = fallback["model"]
             if state.session_id is None and isinstance(fallback.get("session_id"), str):
                 state.session_id = fallback["session_id"]
+            self._apply_cancel_marker(state)
             final_status = state.status
             if final_status != "cancelled":
                 if timed_out:
@@ -1297,6 +1404,7 @@ class RunManager:
             }
         usage = codex_run.run_usage_updates(snapshot, self.data_dir)
         with state.lock:
+            self._apply_cancel_marker(state)
             if state.status != "cancelled":
                 state.status = final_status
             state.usage_result = usage
@@ -1312,6 +1420,9 @@ class RunManager:
         etype = evt.get("type")
         with state.lock:
             observed_usage = state.usage_stream.observe(evt)
+            if etype in codex_run.PROGRESS_EVENTS or observed_usage:
+                state.last_activity_mono = time.monotonic()
+                state.last_activity_at = time.time()
             if (etype in codex_run.PROGRESS_EVENTS or observed_usage) and codex_run.is_reconnect_error(state.error):
                 state.error = None
             if etype == "thread.started":
@@ -1416,9 +1527,7 @@ class RunManager:
         if data.get("status") == "done" and codex_run.is_reconnect_error(data.get("error")):
             data["error"] = None
         if data.get("status") == "running":
-            raw_pid = data.get("pid")
-            pid = raw_pid if isinstance(raw_pid, int) else None
-            if _is_pid_alive(pid):
+            if _run_owner_alive(data):
                 started_at = data.get("started_at")
                 if isinstance(started_at, (int, float)):
                     data["elapsed_sec"] = round(max(0.0, time.time() - float(started_at)), 2)
@@ -1439,6 +1548,10 @@ class RunManager:
             for key in ("tokens_used", "usage"):
                 if key in usage:
                     summary[key] = usage[key]
+        return self._without_usage_details(summary)
+
+    @staticmethod
+    def _without_usage_details(summary: dict[str, Any]) -> dict[str, Any]:
         for key in (
             "usage_baseline", "usage_cumulative", "usage_responses", "usage_steps",
             "usage_stream_responses", "usage_stream_snapshots", "usage_turn_ids",
@@ -1446,43 +1559,72 @@ class RunManager:
             summary.pop(key, None)
         return summary
 
-    def wait_run(self, run_id: str, timeout: int = 150) -> dict[str, Any]:
+    def wait_run(self, run_id: str, timeout: int | None = None) -> dict[str, Any]:
+        default, maximum = _wait_limits()
+        if timeout is None:
+            timeout = default
+        if type(timeout) is not int or timeout <= 0:
+            raise InvalidWaitTimeout("'timeout' must be a positive integer in seconds.")
+        timeout = min(timeout, maximum)
+        started = time.monotonic()
+        deadline = started + timeout
         with self._lock:
             state = self._runs.get(run_id)
         if state is None:
             persisted = self._load_persisted_state(run_id)
             if persisted is None:
                 raise ValueError(f"Unknown run_id: {run_id}")
-            persisted = self._normalize_persisted_state(persisted)
-            deadline = time.monotonic() + timeout if timeout > 0 else None
-            while persisted.get("status") == "running":
-                if deadline is not None and time.monotonic() >= deadline:
-                    persisted["wait_timed_out"] = True
-                    persisted["hint"] = (
-                        f"Worker is still running; call wait_codex_task(run_id={run_id!r}) again "
-                        "to continue waiting."
-                    )
+            while True:
+                persisted = self._normalize_persisted_state(persisted)
+                remaining = deadline - time.monotonic()
+                if persisted.get("status") != "running" or remaining <= 0:
                     break
-                time.sleep(0.5)
+                time.sleep(min(0.5, remaining))
                 reloaded = self._load_persisted_state(run_id)
                 if reloaded is None:
-                    break
-                persisted = self._normalize_persisted_state(reloaded)
-            persisted.pop("events", None)
-            persisted.pop("seq", None)
+                    raise ValueError(f"Run state disappeared: {run_id}")
+                persisted = reloaded
+            raw_events = persisted.pop("events", None)
+            events = raw_events if isinstance(raw_events, list) else []
+            sequence = persisted.pop("seq", None)
+            seq = max(sequence, len(events)) if type(sequence) is int else len(events)
             persisted.setdefault("changed_files", [])
-            return self._with_current_usage(persisted)
+            event = events[-1] if events and isinstance(events[-1], dict) else None
+            activity = persisted.get("last_activity_at")
+            if not isinstance(activity, (int, float)):
+                try:
+                    activity = self._state_path(run_id).stat().st_mtime
+                except OSError:
+                    activity = None
+            idle = time.time() - activity if activity is not None else None
+            summary = persisted
+        else:
+            state.done_event.wait(timeout=max(0.0, deadline - time.monotonic()))
+            with state.lock:
+                summary = state.to_summary_dict(include_usage_details=state.status != "running")
+                seq = state.seq
+                event = state.events[-1] if state.events else None
+                idle = time.monotonic() - state.last_activity_mono
 
-        finished = state.done_event.wait(timeout=timeout if timeout > 0 else None)
-        with state.lock:
-            summary = state.to_summary_dict()
-        if not finished:
-            summary["wait_timed_out"] = True
-            summary["hint"] = (
-                f"Worker is still running; call wait_codex_task(run_id={run_id!r}) again "
-                "to continue waiting."
-            )
-        return self._with_current_usage(summary)
+        summary["effective_timeout_sec"] = timeout
+        if summary["status"] != "running":
+            return self._with_current_usage(summary)
+
+        elapsed = summary.get("elapsed_sec") or 0
+        suggested = min(maximum, max(15, int(elapsed / 2)))
+        if idle is not None and idle < 30:
+            suggested = min(maximum, max(suggested, timeout))
+        elif idle is not None and idle >= 60:
+            suggested = min(suggested, 30)
+        summary.update(
+            wait_timed_out=True, waited_sec=round(time.monotonic() - started, 2),
+            latest_seq=seq, event_count=seq,
+            idle_sec=round(max(0.0, idle), 2) if idle is not None else None,
+            last_event_summary=_last_event_summary(event),
+            suggested_next_wait_sec=suggested,
+            hint="Assess elapsed time and recent activity, then continue waiting on this run_id.",
+        )
+        return self._without_usage_details(summary)
 
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
         with self._lock:
@@ -1622,8 +1764,8 @@ class RunManager:
                 cancel_marker.parent.mkdir(parents=True, exist_ok=True)
                 cancel_marker.touch(exist_ok=True)
 
-                pid = persisted.get("pid")
-                if isinstance(pid, int) and _is_pid_alive(pid):
+                pid = persisted.get("pid") if persisted.get("source") == "cli" else None
+                if type(pid) is int and pid != os.getpid() and _is_pid_alive(pid):
                     codex_run.terminate_pid(pid, force=False)
 
                     def _force_kill_ext(target_pid: int = pid) -> None:
@@ -1768,9 +1910,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "title": "Wait for Codex Worker",
         "description": (
             "Wait for a run started by start_codex_task to complete (up to timeout seconds, "
-            "default 150s to stay safely under MCP client 180s call limits) and return its "
+            "150s by default to stay below Antigravity’s ~180s call limit) and return its "
             "handoff result, changed_files, and a scoped diff summary when available. If "
-            "wait_timed_out=true with status='running', call wait_codex_task again."
+            "wait_timed_out=true with status='running', reassess progress and wait on the same run_id."
         ),
         "inputSchema": {
             "type": "object",
@@ -1779,9 +1921,10 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "properties": {
                 "run_id": {"type": "string", "description": "Run ID returned by start_codex_task."},
                 "timeout": {
-                    "type": "integer",
+                    "type": ["integer", "null"],
                     "default": 150,
-                    "description": "Maximum seconds to wait per call (default: 150; re-call if wait_timed_out=true).",
+                    "minimum": 1,
+                    "description": "Positive integer seconds, or null to use the default. Larger requests are clamped.",
                 },
             },
         },
@@ -1948,7 +2091,25 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS_DEF}
+                default, maximum = _wait_limits()
+                tools = []
+                for definition in TOOLS_DEF:
+                    if definition["name"] != "wait_codex_task":
+                        tools.append(definition)
+                        continue
+                    tool = deepcopy(definition)
+                    timeout = tool["inputSchema"]["properties"]["timeout"]
+                    timeout.update(
+                        default=default,
+                        description=f"Positive integer seconds, or null for {default}s. Requests above {maximum}s are clamped.",
+                    )
+                    tool["description"] = (
+                        f"Wait up to {maximum}s per call ({default}s by default) for a worker handoff. "
+                        "On a running timeout, reassess progress and wait on the same run_id. "
+                        "Antigravity's usual transport limit is about 180s."
+                    )
+                    tools.append(tool)
+                result = {"tools": tools}
             elif method == "tools/call":
                 name = str(params.get("name") or "")
                 arguments = dict(params.get("arguments") or {})
@@ -1994,6 +2155,8 @@ class McpServer:
                 return self._error(req_id, -32601, f"Method not found: {method}")
 
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except InvalidWaitTimeout as exc:
+            return self._error(req_id, -32602, str(exc))
         except Exception as exc:
             return self._error(req_id, -32603, str(exc))
 
@@ -2024,8 +2187,7 @@ class McpServer:
             run_id = str(args.get("run_id") or "").strip()
             if not run_id:
                 raise ValueError("'run_id' is required.")
-            timeout = int(args.get("timeout") or 150)
-            summary = self.manager.wait_run(run_id, timeout=timeout)
+            summary = self.manager.wait_run(run_id, timeout=args.get("timeout"))
             diff_summary = _summarize_run_diff(summary)
             if diff_summary:
                 summary = {**summary, "diff_summary": diff_summary}
@@ -2035,8 +2197,10 @@ class McpServer:
                 if summary.get(key):
                     handoff[key] = summary.get(key)
             still_running = bool(summary.get("wait_timed_out")) and summary.get("status") == "running"
+            handoff["effective_timeout_sec"] = summary.get("effective_timeout_sec")
             if still_running:
                 handoff.update(wait_timed_out=True, hint=summary.get("hint"))
+                handoff.update({key: summary.get(key) for key in WAIT_PROGRESS_FIELDS})
             return {
                 "content": [
                     {
@@ -2169,11 +2333,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Codex Worker MCP App Server")
     parser.add_argument(
         "--data-dir",
-        default=str(Path.home() / ".codex" / "codex-in-anti-data"),
+        default=str(codex_run.get_shared_runs_dir().parent),
         help="Persistent directory for run state and logs.",
     )
     args = parser.parse_args()
     manager = RunManager(Path(args.data_dir).expanduser())
+    atexit.register(manager.shutdown)
+    manager.start_usage_snapshots()
     server = McpServer(manager)
 
     write_lock = threading.Lock()
@@ -2215,6 +2381,7 @@ def main() -> int:
                     pool.submit(_handle_and_reply, req)
     finally:
         manager.shutdown()
+        atexit.unregister(manager.shutdown)
 
     return 0
 

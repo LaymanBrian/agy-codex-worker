@@ -1,6 +1,7 @@
 """Offline coverage of Windows worker launch and file handling."""
 
 import argparse
+import ctypes
 import hashlib
 import io
 import json
@@ -62,6 +63,38 @@ class WindowsWorkerTests(unittest.TestCase):
             resume=resume,
         )
         return command
+
+    def test_windows_durable_publish_uses_write_through_and_falls_back_if_missing(self):
+        target = self.root / "checkpoint.json"
+        move = Mock(side_effect=lambda staged, path, flags: os.replace(staged, path) or True)
+        windll = SimpleNamespace(kernel32=SimpleNamespace(MoveFileExW=move))
+        with patch.object(worker, "os", windows_os()), patch.object(ctypes, "windll", windll, create=True):
+            worker._replace_usage_ledger(target, b"first", sync_directory=True)
+        staged, path, flags = move.call_args.args
+        self.assertEqual(Path(staged).parent, target.parent)
+        self.assertEqual(path, str(target))
+        self.assertEqual(flags, 0x1 | 0x8)
+        self.assertEqual(target.read_bytes(), b"first")
+        unavailable = SimpleNamespace(kernel32=SimpleNamespace())
+        with patch.object(worker, "os", windows_os()), patch.object(ctypes, "windll", unavailable, create=True):
+            worker._replace_usage_ledger(target, b"second", sync_directory=True)
+        self.assertEqual(target.read_bytes(), b"second")
+
+    def test_windows_owner_liveness_uses_wait_handle(self):
+        open_process = Mock(return_value=100)
+        wait = Mock(side_effect=[258, 0])
+        close = Mock()
+        windll = SimpleNamespace(kernel32=SimpleNamespace(
+            OpenProcess=open_process, WaitForSingleObject=wait, CloseHandle=close,
+        ))
+        kill = Mock(side_effect=AssertionError("Windows liveness sent a signal"))
+        with patch.object(mcp_server, "os", windows_os(kill=kill)), patch.object(ctypes, "windll", windll, create=True):
+            self.assertTrue(mcp_server._is_pid_alive(456))
+            self.assertFalse(mcp_server._is_pid_alive(456))
+        open_process.assert_called_with(0x00100000, False, 456)
+        wait.assert_called_with(100, 0)
+        self.assertEqual(close.call_count, 2)
+        kill.assert_not_called()
 
     @unittest.skipIf(tomllib is None, "isolated mode requires Python 3.11+")
     def test_isolated_configuration_round_trips_and_respects_sandbox_mode(self):

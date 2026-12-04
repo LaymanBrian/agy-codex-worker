@@ -28,7 +28,8 @@ Main agents call `call_mcp_tool` directly using the inline Quick Schemas in `AGE
      - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
      - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
    - `start_codex_task` returns immediately (~50ms) with a `run_id` and mounts the live inline process viewer in the conversation.
-   - `wait_codex_task` defaults to `timeout=150s` per call (under Antigravity's 180s MCP tool-call limit). Re-call it on `wait_timed_out: true` with `status: "running"`. The inline card shows live progress, so do not pair either call with `update_focus`.
+   - Estimate task duration at dispatch. Set `wait_codex_task(timeout=...)` up to 150s per Antigravity call. For clearly multi-minute work, use one deferred bounded check if the host exposes `schedule`.
+   - On `wait_timed_out: true` with `status: "running"`, reassess the remaining time using `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, `changed_files`, and `suggested_next_wait_sec`. Keep waiting on the same `run_id`. Silence during reasoning alone does not indicate a stall. The inline card shows progress, so omit `update_focus`.
    - For justified parallel batches, start independent workers first, then wait on each `run_id`. Avoid duplicating active work and serialize conflicting edits within a checkout. Use separate worktrees for overlapping parallel writes and delegate integration.
 3. **Cache-Optimal Session Dispatch (`cold` vs `resume` vs `fork`)**:
    - Every run persists its session by default (`persist: true`) and returns a `session_id`.

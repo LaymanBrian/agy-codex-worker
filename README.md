@@ -117,7 +117,9 @@ python3 "$SCRIPT" update
 - **按共享前缀比例选冷启动或 `fork`**：常规前后端分离直接各自冷启动独立会话最省 Token；仅当多个并行任务都必须阅读大量相同协议/Schema/公共规范时，才先跑 1 轮只读预热（`mode: "write"`、仅读公共文件），再用 `fork_from_session_id` 分叉。
 - **按文件边界选择是否启用 `worktree`**：多个并行模块修改**严格互不重叠的目录**且不会争抢同一构建产物时，共享同一 `cwd` 可获得最高前缀缓存命中率；若可能修改相同文件、公共配置/锁文件或共享构建目录，请各自指定不同的 `worktree` 名称（续跑 worktree 任务时直接将该 worktree 路径作为 `cwd` 传入，不要再次传 `worktree`）。
 - **分叉分支的后续修补用自身 `session_id`**：每个 `fork` 任务都会生成独立的新 `session_id`；若某分支在验收时报错需要继续修改，直接传该分支返回的 `session_id` 续跑，不要再次传 `fork_from_session_id`。
-- **长任务分段等待**：`wait_codex_task` 默认每次最多等待 `150s`（避开宿主 180s MCP 单次调用硬超时）；若返回 `wait_timed_out: true` 且 `status: "running"`，属于正常心跳返回（`isError: false`），继续再次调用 `wait_codex_task(run_id=...)` 即可。
+- **长任务分段等待**：派发时估计任务时长，按剩余时间调用 `wait_codex_task`。每次默认最多等 `150s`，为 Antigravity 约 `180s` 的 MCP 调用超时留出余量。收到 `wait_timed_out: true` 时，根据已用时间、事件序号、空闲时间和建议等待时间，用同一个 `run_id` 继续等。
+- **等待配置**：`CODEX_WAIT_DEFAULT_TIMEOUT` 默认 `150` 秒，受 `CODEX_WAIT_MAX_TIMEOUT` 限制。后者默认 `150` 秒，仅在确认宿主支持更长单次 MCP 调用时调大，最高 `900` 秒。
+- **用量快照**：`CODEX_USAGE_SNAPSHOT_INTERVAL_SEC` 默认 `1800` 秒，设为 `0` 关闭定时快照。CLI 的 `stats --snapshot` 增量刷新，`stats --rebuild-snapshot` 从源文件重建，`stats --repair` 修复后自动重建。MCP 和 CLI 使用相同的数据目录时共享快照。
 
 ## 目录结构
 

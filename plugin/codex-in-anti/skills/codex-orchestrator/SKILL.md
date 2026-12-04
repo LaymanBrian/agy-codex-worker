@@ -81,8 +81,8 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
        - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
        - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
    - **Waiting strategy**:
-     - `wait_codex_task` defaults to `timeout=150s` per call (safely below Antigravity's 180s MCP tool-call limit). If it returns `wait_timed_out: true` with `status: "running"`, re-call `wait_codex_task(run_id=...)` until it reaches a terminal state (`done` / `error` / `cancelled`).
-     - For a **single or sequential step**: call `start_codex_task(...)` then `wait_codex_task(run_id=...)` (repeating if `wait_timed_out: true`).
+     - Estimate task duration at dispatch, then choose `wait_codex_task(run_id=..., timeout=...)` up to 150s per Antigravity call. For clearly multi-minute work, defer one bounded check if the host exposes `schedule`.
+     - On `wait_timed_out: true` with `status: "running"`, use `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, `changed_files`, and `suggested_next_wait_sec` to update the estimate and choose the next wait on the same `run_id`. Silence during reasoning alone does not indicate a stall.
      - For a **parallel batch**, start all independent workers first, then wait for each `run_id`.
      - The inline card shows live progress. Do not pair `update_focus` with either call.
 3. **Prompt cache & session reuse**:
