@@ -313,6 +313,7 @@ class RunState:
     result: Any = None
     error: str | None = None
     diagnostic: str | None = None
+    config_note: str | None = None
     log_file: str = ""
     output_file: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -372,6 +373,8 @@ class RunState:
         }
         if self.diagnostic:
             summary["diagnostic"] = self.diagnostic
+        if self.config_note:
+            summary["config_note"] = self.config_note
         return summary
 
 
@@ -984,14 +987,12 @@ class RunManager:
         effort = params.get("effort")
         effort_str = effort if isinstance(effort, str) and effort in ALLOWED_EFFORTS else None
         persist = bool(params.get("persist", True))
-        resume_sid = params.get("session_id")
-        resume_sid_str = (
-            str(resume_sid).strip() if isinstance(resume_sid, str) and resume_sid.strip() else None
-        )
-        fork_sid = params.get("fork_from_session_id")
-        fork_sid_str = (
-            str(fork_sid).strip() if isinstance(fork_sid, str) and fork_sid.strip() else None
-        )
+        resume_sid_str = None
+        if "session_id" in params:
+            resume_sid_str = codex_run.validate_session_id(params["session_id"], "session_id")
+        fork_sid_str = None
+        if "fork_from_session_id" in params:
+            fork_sid_str = codex_run.validate_session_id(params["fork_from_session_id"], "fork_from_session_id")
         raw_conv_id = params.get("conversation_id")
         explicit_conv_id = (
             str(raw_conv_id).strip()
@@ -1039,6 +1040,9 @@ class RunManager:
 
         worktree_info: dict[str, str] | None = None
         try:
+            command = codex_run.codex_command(self._get_codex_bin())
+            if fork_sid_str:
+                codex_run.require_codex_exec_fork(command, codex_run.build_exec_env())
             run_dir = self.runs_dir / run_id
             run_dir.mkdir(parents=True, exist_ok=True)
             log_file = run_dir / "codex.log"
@@ -1047,7 +1051,11 @@ class RunManager:
             effective_config_mode = codex_run.resolve_config_mode(
                 requested_config_mode, no_worker_profile=False, quiet=True
             )
-            codex_bin = self._get_codex_bin()
+            config_note = (
+                codex_run.PROFILE_FALLBACK_NOTE
+                if requested_config_mode == "isolated" and effective_config_mode == "profile"
+                else None
+            )
             codex_home = codex_run.get_codex_home()
 
             cwd = initial_cwd
@@ -1068,7 +1076,7 @@ class RunManager:
                 persist=persist,
                 raw=False,
             )
-            cmd = [*codex_run.codex_command(codex_bin), "exec"]
+            cmd = [*command, "exec"]
             sandbox = "read-only" if mode == "read-only" else "workspace-write"
             isolated_meta = codex_run.append_codex_flags(
                 cmd,
@@ -1136,6 +1144,7 @@ class RunManager:
                 cwd=str(cwd),
                 mode=mode,
                 config_mode=effective_config_mode,
+                config_note=config_note,
                 model=resolved_model if isinstance(resolved_model, str) else None,
                 effort=resolved_effort,
                 prompt=prompt,
@@ -1164,6 +1173,7 @@ class RunManager:
             thread = threading.Thread(
                 target=self._execute_worker,
                 args=(state, cmd, log_file, output_file, timeout),
+                kwargs={"codex_argv_prefix": command},
                 daemon=True,
             )
             thread.start()
@@ -1214,6 +1224,8 @@ class RunManager:
         log_file: Path,
         output_file: Path,
         timeout: int,
+        *,
+        codex_argv_prefix: list[str] | None = None,
     ) -> None:
         env = codex_run.build_exec_env()
         codex_home = codex_run.usage_codex_home(
@@ -1356,7 +1368,13 @@ class RunManager:
 
         combined_log = "".join(log_lines)
         log_file.write_text(combined_log, encoding="utf-8")
+        exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
         diagnostic = codex_run.windows_write_diagnostic(combined_log, sandbox=sandbox)
+        parse_error = None
+        if exit_code == 2:
+            parse_error, diagnostic = codex_run.codex_cli_parse_error(
+                combined_log, codex_argv_prefix or cmd[:1], env,
+            )
 
         raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
         if not raw_output and state.last_agent_message:
@@ -1368,7 +1386,7 @@ class RunManager:
             state.process = None
             state.finished_at = time.time()
             state.duration_sec = round(state.finished_at - state.started_at, 2)
-            state.exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
+            state.exit_code = exit_code
             state.result = parsed_result
             if diagnostic:
                 state.diagnostic = diagnostic
@@ -1396,7 +1414,10 @@ class RunManager:
                         state.error = None
                 else:
                     final_status = "error"
-                    if not state.error or codex_run.is_reconnect_error(state.error):
+                    if parse_error:
+                        state.error = parse_error
+                        self._append_event(state, {"kind": "error", "message": parse_error})
+                    elif not state.error or codex_run.is_reconnect_error(state.error):
                         state.error = f"codex exited with code {state.exit_code}"
             snapshot = {
                 **state.to_summary_dict(), "status": final_status,
@@ -2162,7 +2183,15 @@ class McpServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "start_codex_task":
-            state = self.manager.start_run(args)
+            try:
+                state = self.manager.start_run(args)
+            except codex_run.CodexForkUnsupported as exc:
+                failure = {"ok": False, "status": "error", "error": str(exc), "diagnostic": exc.diagnostic}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(failure, ensure_ascii=False)}],
+                    "structuredContent": failure,
+                    "isError": True,
+                }
             summary = state.to_summary_dict()
             structured = {
                 "view": "run",
@@ -2177,6 +2206,8 @@ class McpServer:
                 f"run_id={state.run_id} mode={state.mode} cwd={state.cwd!r}{fork_note}. "
                 f"Call wait_codex_task(run_id={state.run_id!r}) next."
             )
+            if state.config_note:
+                text += f" {state.config_note}"
             return {
                 "content": [{"type": "text", "text": text}],
                 "structuredContent": structured,
@@ -2193,7 +2224,7 @@ class McpServer:
                 summary = {**summary, "diff_summary": diff_summary}
             handoff_keys = ("ok", "status", "run_id", "session_id", "changed_files", "result")
             handoff = {key: summary.get(key) for key in handoff_keys}
-            for key in ("worktree", "diff_summary", "error", "diagnostic"):
+            for key in ("worktree", "diff_summary", "error", "diagnostic", "config_note"):
                 if summary.get(key):
                     handoff[key] = summary.get(key)
             still_running = bool(summary.get("wait_timed_out")) and summary.get("status") == "running"

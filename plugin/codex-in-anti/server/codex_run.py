@@ -95,6 +95,13 @@ SENSITIVE_KEY_PATTERN = re.compile(
     r"(api_?key|bearer|secret|password|authorization|cookie|credential|_token$|^token$)",
     re.IGNORECASE,
 )
+PROFILE_FALLBACK_NOTE = (
+    "Python < 3.11 lacks tomllib. Using profile mode without automatic inherited MCP disabling. "
+    "Use Python 3.11 or newer for isolated mode."
+)
+MIN_CODEX_FORK_VERSION = "0.148.0"
+_CODEX_PROBE_CACHE: dict[tuple, subprocess.CompletedProcess[str]] = {}
+_CODEX_PROBE_LOCK = threading.Lock()
 
 
 def get_codex_home() -> Path:
@@ -298,6 +305,111 @@ def build_exec_env() -> dict[str, str]:
             path_parts.insert(0, prefix)
     env["PATH"] = os.pathsep.join(path_parts)
     return env
+
+
+def _resolved_codex_argv(prefix: list[str] | tuple[str, ...], env: dict[str, str]) -> tuple[Path, ...]:
+    executable = shutil.which(prefix[0], path=env.get("PATH")) or prefix[0]
+    return tuple(Path(arg).resolve() for arg in (executable, *prefix[1:]))
+
+
+def _run_codex_check(
+    prefix: list[str] | tuple[str, ...], args: tuple[str, ...], env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*prefix, *args],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+
+
+def _cached_codex_check(
+    prefix: list[str] | tuple[str, ...], args: tuple[str, ...], env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    try:
+        paths = _resolved_codex_argv(prefix, env)
+        stats = [path.stat() for path in paths]
+    except (OSError, RuntimeError):
+        return _run_codex_check(prefix, args, env)
+
+    key = (tuple((str(path), stat.st_mtime_ns, stat.st_size) for path, stat in zip(paths, stats)), args)
+    with _CODEX_PROBE_LOCK:
+        if key not in _CODEX_PROBE_CACHE:
+            result = _run_codex_check(prefix, args, env)
+            if len(_CODEX_PROBE_CACHE) >= 64:
+                _CODEX_PROBE_CACHE.clear()
+            _CODEX_PROBE_CACHE[key] = result
+        return _CODEX_PROBE_CACHE[key]
+
+
+def probe_codex_exec_fork(codex_argv_prefix: list[str] | tuple[str, ...], env: dict[str, str]) -> bool:
+    """Check for the subcommand. Older CLIs show generic help for `exec fork --help`."""
+    try:
+        return _cached_codex_check(codex_argv_prefix, ("exec", "help", "fork"), env).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def codex_cli_version(prefix: list[str] | tuple[str, ...], env: dict[str, str]) -> str | None:
+    try:
+        result = _cached_codex_check(prefix, ("--version",), env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return next((line.strip() for line in (result.stdout or result.stderr).splitlines()
+                     if line.strip() and not line.lstrip().lower().startswith("warning")), None)
+    return None
+
+
+def codex_cli_description(prefix: list[str] | tuple[str, ...], env: dict[str, str]) -> str:
+    try:
+        paths = _resolved_codex_argv(prefix, env)
+    except (OSError, RuntimeError):
+        paths = prefix
+    launcher = " ".join(f'"{path}"' for path in paths)
+    version = codex_cli_version(prefix, env) or "version unavailable"
+    return f"{launcher} ({version})"
+
+
+class CodexForkUnsupported(RuntimeError):
+    def __init__(self, cli_description: str):
+        super().__init__(f"codex exec fork requires Codex CLI >= {MIN_CODEX_FORK_VERSION}.")
+        self.diagnostic = (
+            f"Resolved Codex CLI {cli_description}. Upgrade Codex CLI or start a fresh session "
+            "without fork_from_session_id and include the needed context explicitly in the prompt."
+        )
+
+
+def require_codex_exec_fork(prefix: list[str] | tuple[str, ...], env: dict[str, str]) -> None:
+    if not probe_codex_exec_fork(prefix, env):
+        raise CodexForkUnsupported(codex_cli_description(prefix, env))
+
+
+def validate_session_id(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"'{name}' must be a non-empty session ID.")
+    session_id = value.strip()
+    if session_id.startswith("-"):
+        raise ValueError(f"'{name}' must not start with '-'. Pass the session ID without any CLI flags.")
+    return session_id
+
+
+def codex_cli_parse_error(
+    log_text: str, prefix: list[str] | tuple[str, ...], env: dict[str, str],
+) -> tuple[str, str]:
+    # Both launch paths merge stderr into the log. Clap emits its error before the usage block.
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log_text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    detail = next((line for line in lines if line.lower().startswith(("error:", "fatal:"))), None)
+    if detail is None:
+        detail = next((line for line in lines if not line.lower().startswith(
+            ("warning", "warn", "info", "usage:", "tip:", "for more information")
+        )), "No CLI error text was printed. See codex.log.")
+    return f"codex exited with code 2: {detail}", f"Resolved Codex CLI {codex_cli_description(prefix, env)}"
 
 
 def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
@@ -722,7 +834,7 @@ def resolve_config_mode(requested_mode: str, no_worker_profile: bool, quiet: boo
     if requested_mode == "isolated" and tomllib is None:
         if not quiet:
             print(
-                "[codex] warning: Python < 3.11 lacks tomllib; falling back to profile mode.",
+                f"[codex] warning: {PROFILE_FALLBACK_NOTE}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1061,6 +1173,8 @@ class PanelStateSyncer:
             "log_file": meta.get("log_file"),
             "output_file": meta.get("output_file"),
         }
+        if meta.get("config_note"):
+            self.state["config_note"] = meta["config_note"]
 
     def write(self) -> None:
         try:
@@ -1149,6 +1263,35 @@ def check_resume_add_dir(exec_command: tuple[str, ...], cwd: Path) -> None:
         )
 
 
+def inherited_mcp_disable_overrides(codex_home: Path) -> list[str]:
+    """Disable inherited servers while respecting worker-specific server definitions."""
+    if tomllib is None:
+        return []
+    base, base_error = load_toml_file(codex_home / "config.toml")
+    worker, worker_error = load_toml_file(codex_home / "worker.config.toml")
+    inherited = base.get("mcp_servers", {})
+    worker_servers = worker.get("mcp_servers", {})
+    if base_error or worker_error or not isinstance(inherited, dict) or not isinstance(worker_servers, dict):
+        return []
+
+    overrides = []
+    for name, server in inherited.items():
+        # Codex splits CLI override paths on dots, including dots in quoted keys.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not isinstance(server, dict):
+            continue
+        transports = server.keys() & {"command", "url"}
+        if len(transports) != 1:
+            continue
+        transport = server[next(iter(transports))]
+        if not isinstance(transport, str) or not transport.strip():
+            continue
+        worker_server = worker_servers.get(name)
+        if isinstance(worker_server, dict) and worker_server.keys() & {"enabled", "command", "url"}:
+            continue
+        overrides.append(f"mcp_servers.{name}.enabled=false")
+    return overrides
+
+
 def append_codex_flags(
     cmd: list[str],
     args: argparse.Namespace,
@@ -1189,6 +1332,8 @@ def append_codex_flags(
     elif config_mode == "profile":
         if worker_profile_path.is_file():
             cmd.extend(["-p", "worker"])
+        for override in inherited_mcp_disable_overrides(codex_home):
+            cmd.extend(["-c", override])
         if args.model:
             cmd.extend(["-m", args.model])
         if args.effort:
@@ -1277,6 +1422,7 @@ def run_codex(
     resume_session_id: str | None = None,
     resumed: bool = False,
     fork_from_session_id: str | None = None,
+    codex_argv_prefix: list[str] | None = None,
 ) -> dict[str, object]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
     env = build_exec_env()
@@ -1530,6 +1676,8 @@ def run_codex(
     combined_log = "".join(log_lines)
     log_file.write_text(combined_log, encoding="utf-8")
     diagnostic = windows_write_diagnostic(combined_log, sandbox=sandbox)
+    if exit_code == 2:
+        stream_error, diagnostic = codex_cli_parse_error(combined_log, codex_argv_prefix or cmd[:1], env)
     if diagnostic:
         emit_progress(quiet, diagnostic)
         if syncer is not None:
@@ -4107,31 +4255,26 @@ def run_doctor() -> int:
         "version": py_ver,
         "tomllib_available": tomllib is not None,
     }
+    if tomllib is None:
+        checks["python"]["warning"] = PROFILE_FALLBACK_NOTE
     if not checks["python"]["ok"]:
         all_required_ok = False
 
     # 2. codex binary + version
+    command: list[str] | None = None
     try:
         codex_bin = find_codex_bin()
         command = codex_command(codex_bin)
-        ver_proc = subprocess.run(
-            [*command, "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=10,
-        )
-        ver_str = (ver_proc.stdout or ver_proc.stderr).strip()
-        codex_ok = ver_proc.returncode == 0
+        ver_str = codex_cli_version(command, env)
         checks["codex_bin"] = {
-            "ok": codex_ok,
+            "ok": ver_str is not None,
             "required": True,
             "path": codex_bin,
             "command": command,
             "version": ver_str,
         }
+        if ver_str is None:
+            checks["codex_bin"]["error"] = "Could not read the version from codex --version."
     except Exception as exc:
         checks["codex_bin"] = {
             "ok": False,
@@ -4140,6 +4283,12 @@ def run_doctor() -> int:
         }
     if not checks["codex_bin"]["ok"]:
         all_required_ok = False
+    if command and checks["codex_bin"]["ok"]:
+        fork_supported = probe_codex_exec_fork(command, env)
+        checks["codex_exec_fork"] = {"ok": fork_supported, "required": False}
+        if not fork_supported:
+            failure = CodexForkUnsupported(codex_cli_description(command, env))
+            checks["codex_exec_fork"]["warning"] = f"{failure} {failure.diagnostic}"
 
     # 3. auth.json
     auth_file = codex_home / "auth.json"
@@ -4156,8 +4305,10 @@ def run_doctor() -> int:
     # 4. config.toml & worker.config.toml + whitelisted summary
     base_cfg_path = codex_home / "config.toml"
     worker_cfg_path = codex_home / "worker.config.toml"
-    _, base_err = load_toml_file(base_cfg_path)
-    _, worker_err = load_toml_file(worker_cfg_path)
+    base_err = worker_err = None
+    if tomllib is not None:
+        _, base_err = load_toml_file(base_cfg_path)
+        _, worker_err = load_toml_file(worker_cfg_path)
 
     whitelist_summary: dict[str, Any] = {}
     whitelist_err: str | None = None
@@ -4179,6 +4330,26 @@ def run_doctor() -> int:
     }
     if not config_ok:
         all_required_ok = False
+    if worker_cfg_path.is_file():
+        profile_error = "Could not validate the worker profile because the Codex CLI is unavailable."
+        if command and checks["codex_bin"]["ok"]:
+            try:
+                profile_check = _run_codex_check(command, ("-p", "worker", "mcp", "list"), env)
+                profile_error = (
+                    None if profile_check.returncode == 0
+                    else (profile_check.stderr or profile_check.stdout).strip()
+                    or f"codex -p worker mcp list exited with code {profile_check.returncode}."
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                profile_error = str(exc)
+        checks["worker_profile"] = {
+            "ok": profile_error is None,
+            "required": True,
+            "path": str(worker_cfg_path),
+            "error": profile_error,
+        }
+        if profile_error is not None:
+            all_required_ok = False
 
     # 5. handoff_schema.json
     schema_ok = False
@@ -4449,7 +4620,22 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
+    try:
+        if args.subcommand == "fork" or (
+            args.subcommand == "resume" and (args.session_id is not None or not args.last)
+        ):
+            args.session_id = validate_session_id(args.session_id, "session_id")
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
     command = codex_command(find_codex_bin())
+    if args.subcommand == "fork":
+        try:
+            require_codex_exec_fork(command, build_exec_env())
+        except CodexForkUnsupported as exc:
+            failure = {"ok": False, "error": str(exc), "diagnostic": exc.diagnostic}
+            print(json.dumps(failure, ensure_ascii=False, indent=2))
+            return 1
     codex_home = get_codex_home()
     initial_cwd = resolve_directory(
         args.cwd if args.cwd is not None else str(Path.cwd()), label="Working directory"
@@ -4467,6 +4653,7 @@ def main() -> int:
     effective_config_mode = resolve_config_mode(
         args.config_mode, args.no_worker_profile, args.quiet
     )
+    config_note = PROFILE_FALLBACK_NOTE if args.config_mode == "isolated" and effective_config_mode == "profile" else None
     worktree_info: dict[str, str] | None = None
     cwd = initial_cwd
     if args.subcommand in ("exec", "fork") and args.worktree is not None:
@@ -4527,17 +4714,12 @@ def main() -> int:
             cmd.append("resume")
             if args.last:
                 cmd.append("--last")
-            elif args.session_id:
-                cmd.append(args.session_id)
             else:
-                raise ValueError("Provide a session_id or pass --last.")
+                cmd.append(args.session_id)
             cmd.append(prompt_text)
             has_prompt = True
         elif args.subcommand == "fork":
             prompt_text = read_prompt(args.prompt, args.prompt_file)
-            base_sid = str(args.session_id or "").strip()
-            if not base_sid:
-                raise ValueError("Provide a base session_id to fork from.")
             isolated_meta = append_codex_flags(
                 cmd,
                 args,
@@ -4553,7 +4735,7 @@ def main() -> int:
                 allow_json=True,
                 check_git=True,
             )
-            cmd.extend(["fork", base_sid, prompt_text])
+            cmd.extend(["fork", args.session_id, prompt_text])
             has_prompt = True
         elif args.subcommand == "review":
             isolated_meta = append_codex_flags(
@@ -4619,14 +4801,13 @@ def main() -> int:
                 "conversation_title": conv_title,
                 "mode": args.mode,
                 "config_mode": effective_config_mode,
+                "config_note": config_note,
                 "model": fallback_model,
                 "effort": fallback_effort,
                 "prompt": prompt_text,
                 "resume_session_id": args.session_id if args.subcommand == "resume" else None,
                 "resumed": args.subcommand == "resume",
-                "fork_from_session_id": (
-                    args.session_id.strip() if args.subcommand == "fork" else None
-                ),
+                "fork_from_session_id": args.session_id if args.subcommand == "fork" else None,
                 "worktree": worktree_info,
                 "started_at": time.time(),
                 "log_file": str(log_file),
@@ -4653,10 +4834,13 @@ def main() -> int:
         resume_session_id=args.session_id if args.subcommand == "resume" else None,
         resumed=args.subcommand == "resume",
         fork_from_session_id=args.session_id if args.subcommand == "fork" else None,
+        codex_argv_prefix=command,
     )
     summary["config_mode"] = effective_config_mode
+    if config_note:
+        summary["config_note"] = config_note
     if args.subcommand == "fork":
-        summary["fork_from_session_id"] = args.session_id.strip()
+        summary["fork_from_session_id"] = args.session_id
     if worktree_info is not None:
         summary["worktree"] = worktree_info
     summary["command"] = sanitize_command_for_meta(cmd, has_prompt)

@@ -21,10 +21,24 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+
+
+_LEGACY_MCP_HEADER = re.compile(r"\[\s*mcp_servers\s*\.\s*(computer-use|node_repl)\s*\]")
+_TOML_QUOTED_TEXT = re.compile(
+    r'(?P<multiline>"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}|'
+    r"'''(?:'(?!'')|[^'])*'{3,5})"
+    r"""|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*"""
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -444,6 +458,67 @@ def refresh_antigravity_mcp(server_name: str = "codex-in-anti_codex_worker") -> 
         return False
 
 
+def migrate_legacy_worker_mcp_stubs(profile: Path) -> list[str]:
+    """Remove the old two-line MCP declarations while retaining user text and newlines."""
+    target = profile.resolve()
+    original = target.read_bytes()
+    try:
+        text = original.decode("utf-8")
+        config = tomllib.loads(text) if tomllib is not None else None
+    except ValueError:
+        # Leave malformed inputs available for doctor to report.
+        return []
+
+    # Mask multiline strings so embedded examples cannot look like actual TOML tables.
+    visible = _TOML_QUOTED_TEXT.sub(
+        lambda match: re.sub(r"[^\r\n]", " ", match[0]) if match["multiline"] else match[0],
+        text,
+    )
+    lines = re.split(r"(?<=\n)", text)
+    active = [line.partition("#")[0].strip() for line in visible.split("\n")]
+    table_lines = [index for index, line in enumerate(active) if line.startswith("[")]
+    headers = [re.sub(r"""[\s"']""", "", active[index]).lstrip("[") for index in table_lines]
+    if config is None and any("\\" in header for header in headers):
+        return []  # Quoted escapes can hide a reference to the same server.
+    servers = config.get("mcp_servers", {}) if config is not None else {}
+    if not isinstance(servers, dict):
+        return []
+
+    removed = []
+    for start, end in zip(table_lines, [*table_lines[1:], len(active)]):
+        match = _LEGACY_MCP_HEADER.fullmatch(active[start])
+        if not match:
+            continue
+        name = match[1]
+        if config is not None:
+            server = servers.get(name)
+            if not isinstance(server, dict) or server.keys() != {"enabled"} or server["enabled"] is not False:
+                continue
+        elif any(header.startswith(f"mcp_servers.{name}.") for header in headers):
+            continue
+        settings = [index for index in range(start + 1, end) if active[index]]
+        if len(settings) != 1 or not re.fullmatch(r"enabled\s*=\s*false", active[settings[0]]):
+            continue
+        for index in (start, settings[0]):
+            prefix, marker, comment = lines[index].partition("#")
+            indent = prefix[:len(prefix) - len(prefix.lstrip(" \t"))]
+            lines[index] = indent + marker + comment if marker else ""
+        removed.append(name)
+
+    if removed:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix="worker.config.", delete=False) as staged:
+            staged_path = Path(staged.name)
+        try:
+            staged_path.write_bytes("".join(lines).encode("utf-8"))
+            shutil.copymode(target, staged_path)
+            if target.read_bytes() != original:
+                raise RuntimeError(f"{profile} changed during migration. Run the installer again.")
+            staged_path.replace(target)
+        finally:
+            staged_path.unlink(missing_ok=True)
+    return removed
+
+
 def main() -> int:
     _configure_utf8_stdio()
     args = parse_args()
@@ -499,7 +574,11 @@ def main() -> int:
     print(f"[{step}/{total_steps}] Installing Codex worker profile to {target_profile}")
     codex_home.mkdir(parents=True, exist_ok=True)
     if target_profile.is_file() and not args.force:
-        print(f"  -> Skipped: {target_profile} already exists (re-run with --force to overwrite).")
+        removed = migrate_legacy_worker_mcp_stubs(target_profile)
+        if removed:
+            print(f"  -> Migrated {target_profile}. Removed legacy MCP stubs for {', '.join(removed)}.")
+        else:
+            print(f"  -> Skipped: {target_profile} already exists (re-run with --force to overwrite).")
     else:
         shutil.copy2(repo_root / "profiles" / "worker.config.toml", target_profile)
         print(f"  -> Installed {target_profile}")
@@ -511,6 +590,11 @@ def main() -> int:
 
     print(f"[{step}/{total_steps}] Running `codex_run.py doctor`")
     env = os.environ.copy()
+    if do_plugin:
+        plugin_env = _load_existing_mcp_env(plugins_dir / "codex-in-anti" / "mcp_config.json")
+        for key in ("CODEX_BIN", "CODEX_WORKER_NODE_EXE"):
+            if key in plugin_env:
+                env[key] = plugin_env[key]
     env["CODEX_HOME"] = str(codex_home)
     proc = subprocess.run([sys.executable, str(doctor_script), "doctor"], env=env)
     return proc.returncode

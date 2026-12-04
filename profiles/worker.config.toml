@@ -7,7 +7,7 @@
 #   It also forwards Windows sandbox settings and, for write tasks, workspace-write policy.
 #   Desktop plugins, MCP servers, hooks, memories, and chronicle are completely ignored.
 # - `--config-mode profile` (fallback on Python 3.10): passes `-p worker` layered on top of
-#   `~/.codex/config.toml` and relies on the explicit disable blocks below.
+#   `~/.codex/config.toml` and applies the worker settings below.
 
 personality = "pragmatic"
 # Inherit model_reasoning_effort from ~/.codex/config.toml by default; uncomment to pin.
@@ -46,15 +46,8 @@ chronicle = false
 generate_memories = false
 use_memories = false
 
-[mcp_servers.computer-use]
-enabled = false
-
-[mcp_servers.node_repl]
-enabled = false
-
-# Add any custom heavy MCP servers from your `~/.codex/config.toml` if using `profile` mode:
-# [mcp_servers.my-heavy-mcp]
-# enabled = false
+# Add an `enabled = false`-only MCP table only if the server already has a valid
+# `command` or `url` in `~/.codex/config.toml`.
 
 [plugins."documents@openai-primary-runtime"]
 enabled = false
