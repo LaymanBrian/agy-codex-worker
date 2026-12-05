@@ -1084,6 +1084,21 @@ class WaitTests(unittest.TestCase):
         })
         return response.get("result", response.get("error"))
 
+    def test_readme_wait_contract_matches_server_limits(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        wait = next(line for line in readme.splitlines() if line.startswith("- **长任务分段等待**"))
+        limits = next(line for line in readme.splitlines() if line.startswith("- **等待配置**"))
+        self.assertIn("主模型在主对话中直接调用 `wait_codex_task({ run_id })`", wait)
+        self.assertIn("省略 `timeout`", wait)
+        self.assertIn("max(default_timeout_sec, estimated_remaining)", wait)
+        self.assertIn("每段最多 `max_timeout_sec`", wait)
+        with patch.dict(os.environ, {"CODEX_WAIT_MAX_TIMEOUT": "900", "CODEX_WAIT_DEFAULT_TIMEOUT": "900"}):
+            _, maximum = mcp_server._wait_limits()
+        self.assertIn(f"`CODEX_WAIT_MAX_TIMEOUT` 默认 `{maximum}` 秒", limits)
+        self.assertIn(f"`1–{maximum}`", limits)
+        self.assertIn("`CODEX_WAIT_DEFAULT_TIMEOUT`", limits)
+        self.assertIn("`1–max_timeout_sec`", limits)
+
     def test_wait_validation_and_progress_card(self):
         self.manager._append_event(self.state, {"kind": "commentary", "text": "Checked data. " * 30 + "\nsecond line"})
         with patch.dict(os.environ, {
@@ -1100,6 +1115,8 @@ class WaitTests(unittest.TestCase):
                 structured = result["structuredContent"]
                 wait.assert_called_with(timeout=expected)
                 self.assertEqual(text["effective_timeout_sec"], expected)
+                self.assertEqual(text["default_timeout_sec"], 150)
+                self.assertEqual(text["max_timeout_sec"], 150)
                 self.assertTrue(text["wait_timed_out"])
                 self.assertFalse(result["isError"])
                 self.assertEqual(text["elapsed_sec"], 50)
@@ -1108,19 +1125,41 @@ class WaitTests(unittest.TestCase):
                 self.assertEqual(text["event_count"], 1)
                 self.assertEqual(text["changed_files"], ["changed.py"])
                 self.assertEqual(text["last_event_summary"], ("Checked data. " * 30)[:120])
-                self.assertIn(text["suggested_next_wait_sec"], range(15, 151))
+                self.assertEqual(text["suggested_next_wait_sec"], 150)
+                self.assertIn("max(default_timeout_sec, estimated_remaining)", text["hint"])
                 self.assertEqual({key: structured[key] for key in text}, text)
             for bad in (0, -1, 2.5, True, "10", []):
                 result = self.request(timeout=bad)
                 self.assertEqual(result["code"], -32602)
                 self.assertIn("positive integer", result["message"])
             with patch.dict(os.environ, {"CODEX_WAIT_MAX_TIMEOUT": "1200", "CODEX_WAIT_DEFAULT_TIMEOUT": "800"}):
-                self.assertEqual(self.request()["structuredContent"]["effective_timeout_sec"], 800)
-                self.assertEqual(self.request(timeout=1200)["structuredContent"]["effective_timeout_sec"], 900)
-                self.assertEqual(
-                    self.server.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"][1]
-                    ["inputSchema"]["properties"]["timeout"]["default"], 800,
-                )
+                self.assertEqual(self.request()["structuredContent"]["effective_timeout_sec"], 150)
+                self.assertEqual(self.request(timeout=1200)["structuredContent"]["effective_timeout_sec"], 150)
+                tools = self.server.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"]
+                tool = next(tool for tool in tools if tool["name"] == "wait_codex_task")
+                self.assertEqual(tool["inputSchema"]["properties"]["timeout"]["default"], 150)
+                self.assertIn("Omit timeout on the first wait", tool["description"])
+                self.assertIn("max(default_timeout_sec, estimated_remaining)", tool["description"])
+
+    def test_wait_advice_stays_between_default_and_smaller_maximum(self):
+        with (
+            patch.dict(os.environ, {"CODEX_WAIT_MAX_TIMEOUT": "120", "CODEX_WAIT_DEFAULT_TIMEOUT": "80"}),
+            patch.object(self.state.done_event, "wait", return_value=False) as wait,
+            patch.object(mcp_server.time, "time", return_value=1700),
+            patch.object(mcp_server.time, "monotonic", return_value=200),
+        ):
+            idle = self.request(timeout=10)["structuredContent"]
+            self.assertEqual(idle["default_timeout_sec"], 80)
+            self.assertEqual(idle["max_timeout_sec"], 120)
+            self.assertEqual(idle["suggested_next_wait_sec"], 80)
+            self.state.last_activity_mono = 199
+            active = self.request()["structuredContent"]
+            wait.assert_called_with(timeout=80)
+            self.assertEqual(active["suggested_next_wait_sec"], 120)
+            with patch.dict(os.environ, {"CODEX_WAIT_MAX_TIMEOUT": "45"}):
+                clamped = self.request()["structuredContent"]
+                self.assertEqual(clamped["default_timeout_sec"], 45)
+                self.assertEqual(clamped["suggested_next_wait_sec"], 45)
 
     def test_wait_external_uses_monotonic_remaining_and_rechecks_terminal(self):
         self.manager._runs.clear()

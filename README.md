@@ -4,16 +4,17 @@ Antigravity MCP App 插件、独立 CLI Skill 与混合编排工作流（基于�
 
 ## 特性概览
 
-- **白名单配置隔离（`isolated` 模式）**：通过 `--ignore-user-config` 跳过 `~/.codex/config.toml` 中的桌面插件、MCP、Hooks 与 Memories，仅白名单提取 `model`、`model_provider`、`model_reasoning_effort`、provider 配置及 `features.shell_snapshot` 等必要项。
+- **白名单配置隔离（`isolated` 模式）**：Python 3.10+ 默认使用 `--ignore-user-config`，只转发白名单内的模型、provider、`model_instructions_file` 和工作器设置。提示词文件的相对路径以 `$CODEX_HOME` 为基准，`worker.config.toml` 可覆盖主配置。仅转发已启用的 GPT with Taste 插件及它已审核的 Hooks，支持本地和 Git marketplace。可在工作器配置中按插件 ID 设 `enabled = false` 来停用这些 Hooks。
 - **MCP App 实时过程面板（`codex_worker`）**：
   - `start_codex_task` 动态读取 `~/.codex/config.toml`（以及可选的 `worker.config.toml` 覆盖）中的 `model` 与 `model_reasoning_effort`（忽略调用方传入的降档或旧模型参数），默认开启 `persist = true`（方便跨轮 `session_id` 续跑与 `fork_from_session_id` / `codex_run.py fork` 并行分叉复用 Prompt 缓存），`timeout = 1200s`（按最后一条指令/事件开始执行的无活动超时重置计时）。
+  - 主模型在主对话中直接等待，保持内联任务卡片展开，可查看实时进度和完整工具响应。
   - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏多 Tab 监控、按周期/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`），以及 GitHub 更新检查与面板一键「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
 - **混合编排 Skill（`codex-orchestrator`，Codex-First 均衡委派）& 插件内置默认规则（`rules/AGENTS.md`）**：
   - 插件启用时自动通过 `rules/AGENTS.md` 在新对话生效，**无需每次手动输入 `/codex-orchestrator`**（临时跳过可在对话中直接说明，长期停用在 Plugins Manager 关闭插件即可）。
-  - **主模型（轻规划 / 评审 / 微调）**：负责轻量定位（1–3 次查询）、架构拆解、Diff Review，以及真正的小规模精准微调（≤1–2 文件、≤~30 行），避免揽下主体编码。
+  - **主模型（轻规划 / 评审 / 微调）**：负责轻量定位（1–3 次查询）、架构拆解、直接调用 `wait_codex_task`、Diff Review，以及真正的小规模精准微调（≤1–2 文件、≤~30 行），避免揽下主体编码。
   - **Codex Worker（`/codex-worker-mcp`）**：默认承接**主体工程实现**（新功能、重构、≥3 文件或 >~30 行改动、单测编写、离线构建测试、并行任务及深度只读排查）。
-  - **默认执行器（派发与宿主机操作）**：负责派发 `start_codex_task` / `wait_codex_task`、`git diff` 核验、少量收尾胶水改动，以及必须依赖宿主机环境的联网安装、提权、Docker/VM/硬件与 `git commit`/`push`。
-- **环境路径自适应安装**：`install.py` 会自动绑定当前 Python 3.11+ 解释器，并探测非系统路径的 `codex`（如 nvm），写入插件 `mcp_config.json` 的 `env` 中。
+  - **默认执行器（派发与宿主机操作）**：负责派发 `start_codex_task`、`git diff` 核验、少量收尾胶水改动，以及必须依赖宿主机环境的联网安装、提权、Docker/VM/硬件与 `git commit`/`push`。
+- **环境路径自适应安装**：`install.py` 会自动绑定当前 Python 3.10+ 解释器，并探测非系统路径的 `codex`（如 nvm），写入插件 `mcp_config.json` 的 `env` 中。内置 TOML 解析器支持无额外依赖的 Python 3.10 环境。
 
 ## 快速安装
 
@@ -117,8 +118,8 @@ python3 "$SCRIPT" update
 - **按共享前缀比例选冷启动或 `fork`**：常规前后端分离直接各自冷启动独立会话最省 Token；仅当多个并行任务都必须阅读大量相同协议/Schema/公共规范时，才先跑 1 轮只读预热（`mode: "write"`、仅读公共文件），再用 `fork_from_session_id` 分叉。
 - **按文件边界选择是否启用 `worktree`**：多个并行模块修改**严格互不重叠的目录**且不会争抢同一构建产物时，共享同一 `cwd` 可获得最高前缀缓存命中率；若可能修改相同文件、公共配置/锁文件或共享构建目录，请各自指定不同的 `worktree` 名称（续跑 worktree 任务时直接将该 worktree 路径作为 `cwd` 传入，不要再次传 `worktree`）。
 - **分叉分支的后续修补用自身 `session_id`**：每个 `fork` 任务都会生成独立的新 `session_id`；若某分支在验收时报错需要继续修改，直接传该分支返回的 `session_id` 续跑，不要再次传 `fork_from_session_id`。
-- **长任务分段等待**：派发时估计任务时长，按剩余时间调用 `wait_codex_task`。每次默认最多等 `150s`，为 Antigravity 约 `180s` 的 MCP 调用超时留出余量。收到 `wait_timed_out: true` 时，根据已用时间、事件序号、空闲时间和建议等待时间，用同一个 `run_id` 继续等。
-- **等待配置**：`CODEX_WAIT_DEFAULT_TIMEOUT` 默认 `150` 秒，受 `CODEX_WAIT_MAX_TIMEOUT` 限制。后者默认 `150` 秒，仅在确认宿主支持更长单次 MCP 调用时调大，最高 `900` 秒。
+- **长任务分段等待**：主模型在主对话中直接调用 `wait_codex_task({ run_id })`。每个新任务首次等待时省略 `timeout`，使用 `default_timeout_sec`（通常为 150 秒）。收到 `wait_timed_out: true` 且 `status: "running"` 时，根据 `elapsed_sec`、`latest_seq`、`idle_sec`、`last_event_summary` 和 `changed_files` 估算剩余时长。用同一个 `run_id` 依次分段等待 `max(default_timeout_sec, estimated_remaining)`，每段最多 `max_timeout_sec` 秒。预算用完后重新估算，任务进入终态时立即结束等待。
+- **等待配置**：`CODEX_WAIT_MAX_TIMEOUT` 默认 `150` 秒，有效范围为 `1–150` 秒，为 Antigravity 约 `180` 秒的 MCP 超时留出余量。`CODEX_WAIT_DEFAULT_TIMEOUT` 默认 `150` 秒，有效范围为 `1–max_timeout_sec` 秒。两项配置的整数值会限制在各自范围内，无效值按默认值处理。
 - **用量快照**：`CODEX_USAGE_SNAPSHOT_INTERVAL_SEC` 默认 `1800` 秒，设为 `0` 关闭定时快照。CLI 的 `stats --snapshot` 增量刷新，`stats --rebuild-snapshot` 从源文件重建，`stats --repair` 修复后自动重建。MCP 和 CLI 使用相同的数据目录时共享快照。
 
 ## 目录结构

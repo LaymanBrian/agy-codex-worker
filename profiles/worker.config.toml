@@ -2,11 +2,12 @@
 # Place at `$CODEX_HOME/worker.config.toml` (default: `~/.codex/worker.config.toml`).
 #
 # How `codex_run.py` uses this file:
-# - `--config-mode isolated` (default on Python 3.11+): passes `--ignore-user-config` to Codex CLI
+# - `--config-mode isolated` (default on Python 3.10+): passes `--ignore-user-config` to Codex CLI
 #   and forwards allowlisted model, provider, worker, and shell environment settings.
 #   It also forwards Windows sandbox settings and, for write tasks, workspace-write policy.
-#   Desktop plugins, MCP servers, hooks, memories, and chronicle are completely ignored.
-# - `--config-mode profile` (fallback on Python 3.10): passes `-p worker` layered on top of
+#   Reviewed hooks from an enabled GPT with Taste plugin are forwarded selectively.
+#   Set enabled = false for the exact plugin ID below to opt out in isolated mode.
+# - `--config-mode profile`: passes `-p worker` layered on top of
 #   `~/.codex/config.toml` and applies the worker settings below.
 
 personality = "pragmatic"
@@ -21,6 +22,7 @@ tool_output_token_limit = 10000
 # Optional: pin a dedicated model or provider for worker runs (otherwise inherited from ~/.codex/config.toml).
 # model = "gpt-6.1-terra"
 # model_provider = "openai"
+# model_instructions_file = "prompts/worker.md" # Relative paths resolve from $CODEX_HOME.
 
 developer_instructions = """
 You are running as a non-interactive worker invoked by an orchestrator agent.
@@ -31,13 +33,17 @@ Batch related shell reads and verification commands with && where each command s
 Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers.
 """
 
+# To opt out of Taste hooks using the standard local marketplace ID, uncomment:
+# [plugins."gpt-with-taste@gpt-with-taste-local"]
+# enabled = false
+
 # --- Settings below apply when running in `--config-mode profile` (`codex exec -p worker`) ---
 
 [agents]
 enabled = false
 
 [features]
-hooks = false
+hooks = false # Profile mode only. Use the Taste plugin entry to opt out in isolated mode.
 js_repl = false
 memories = false
 chronicle = false

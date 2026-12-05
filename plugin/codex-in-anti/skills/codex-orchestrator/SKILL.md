@@ -43,9 +43,9 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
 
 | Role | Responsible For | Avoid / Guardrail |
 | :--- | :--- | :--- |
-| **Main Model** | User alignment, high-level orchestration, handoff sign-off, trivial low-risk one-file edits (≤20 changed lines), and standalone throwaway scripts (≤80 lines) | Duplicate source reads or searches, direct takeover of delegated work |
+| **Main Model** | User alignment, high-level orchestration, direct `wait_codex_task` calls, handoff sign-off, trivial low-risk one-file edits (≤20 changed lines), and standalone throwaway scripts (≤80 lines) | Duplicate source reads or searches, direct takeover of delegated work |
 | **Codex Worker** | Codebase exploration, editing, test authoring and execution, offline builds, and code review | Network downloads, `sudo`, Docker/VM/hardware access, writing outside workspace |
-| **Default Executor (Dispatch & Host Ops)** | Calling `start_codex_task` / `wait_codex_task` and running **host-only** commands (network, installs, services, `git commit`/`push`, E2E/hardware) | Re-implementing `[Codex]` steps directly or bypassing Codex for non-trivial bug fixes |
+| **Default Executor (Dispatch & Host Ops)** | Calling `start_codex_task` and running **host-only** commands (network, installs, services, `git commit`/`push`, E2E/hardware) | Re-implementing `[Codex]` steps directly or bypassing Codex for non-trivial bug fixes |
 
 ## 2. Standard 4-Phase Workflow
 
@@ -81,10 +81,9 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
        - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
        - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
    - **Waiting strategy**:
-     - Estimate task duration at dispatch, then choose `wait_codex_task(run_id=..., timeout=...)` up to 150s per Antigravity call. For clearly multi-minute work, defer one bounded check if the host exposes `schedule`.
-     - On `wait_timed_out: true` with `status: "running"`, use `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, `changed_files`, and `suggested_next_wait_sec` to update the estimate and choose the next wait on the same `run_id`. Silence during reasoning alone does not indicate a stall.
-     - For a **parallel batch**, start all independent workers first, then wait for each `run_id`.
-     - The inline card shows live progress. Do not pair `update_focus` with either call.
+     - Start all independent workers in a parallel batch first. For each new run, the Main Model calls `wait_codex_task({ run_id })` directly in the main chat. Omit `timeout` on the initial call to use `default_timeout_sec` (normally 150s).
+     - On `wait_timed_out: true` with `status: "running"`, estimate remaining time from `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, and `changed_files`. Wait on the same run for `max(default_timeout_sec, estimated_remaining)` in sequential `wait_codex_task` calls of at most `max_timeout_sec` (150s at most). Reassess after each budget and stop early on terminal status. Silence during reasoning alone does not indicate a stall.
+     - Keep the inline `start_codex_task` card expanded for live progress and read the full MCP responses in the main chat. Do not pair `update_focus` with either call.
 3. **Prompt cache & session reuse**:
    - **Distinct tasks (e.g., frontend vs backend)**: keep separate sessions. Omit both session parameters unless forking with substantial shared context. Never pass one task's `session_id` to a different task.
    - **Sequential iteration on the SAME module**: pass that worker's own previous `session_id` when continuing work on the same files/iteration (or recovering from a failure/timeout) while keeping `mode` and `cwd` consistent; if it ran in a `worktree`, pass that worktree path as `cwd` and omit `worktree`.

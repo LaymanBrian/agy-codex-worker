@@ -25,13 +25,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from codecs import BOM_UTF8
+from functools import lru_cache
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    tomllib = None
-
+from typing import Any, Callable
 
 _LEGACY_MCP_HEADER = re.compile(r"\[\s*mcp_servers\s*\.\s*(computer-use|node_repl)\s*\]")
 _TOML_QUOTED_TEXT = re.compile(
@@ -39,6 +36,12 @@ _TOML_QUOTED_TEXT = re.compile(
     r"'''(?:'(?!'')|[^'])*'{3,5})"
     r"""|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*"""
 )
+
+
+@lru_cache(maxsize=1)
+def _worker_toml_parser() -> Callable[[bytes], dict[str, Any]]:
+    script = Path(__file__).resolve().parent / "plugin" / "codex-in-anti" / "server" / "codex_run.py"
+    return runpy.run_path(str(script))["parse_toml"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -175,7 +178,7 @@ def build_mcp_config(
     if not isinstance(server_cfg, dict):
         return cfg
 
-    # Pin the current Python interpreter (preserves miniconda/pyenv/venv Python 3.11+).
+    # Pin the current Python interpreter (preserves miniconda/pyenv/venv Python 3.10+).
     server_cfg["command"] = sys.executable or ("python" if os.name == "nt" else "python3")
 
     env_block = dict(server_cfg.get("env") or {})
@@ -463,9 +466,9 @@ def migrate_legacy_worker_mcp_stubs(profile: Path) -> list[str]:
     target = profile.resolve()
     original = target.read_bytes()
     try:
-        text = original.decode("utf-8")
-        config = tomllib.loads(text) if tomllib is not None else None
-    except ValueError:
+        config = _worker_toml_parser()(original)
+        text = original.decode("utf-8-sig")
+    except (ValueError, RecursionError):
         # Leave malformed inputs available for doctor to report.
         return []
 
@@ -477,10 +480,7 @@ def migrate_legacy_worker_mcp_stubs(profile: Path) -> list[str]:
     lines = re.split(r"(?<=\n)", text)
     active = [line.partition("#")[0].strip() for line in visible.split("\n")]
     table_lines = [index for index, line in enumerate(active) if line.startswith("[")]
-    headers = [re.sub(r"""[\s"']""", "", active[index]).lstrip("[") for index in table_lines]
-    if config is None and any("\\" in header for header in headers):
-        return []  # Quoted escapes can hide a reference to the same server.
-    servers = config.get("mcp_servers", {}) if config is not None else {}
+    servers = config.get("mcp_servers", {})
     if not isinstance(servers, dict):
         return []
 
@@ -490,11 +490,8 @@ def migrate_legacy_worker_mcp_stubs(profile: Path) -> list[str]:
         if not match:
             continue
         name = match[1]
-        if config is not None:
-            server = servers.get(name)
-            if not isinstance(server, dict) or server.keys() != {"enabled"} or server["enabled"] is not False:
-                continue
-        elif any(header.startswith(f"mcp_servers.{name}.") for header in headers):
+        server = servers.get(name)
+        if not isinstance(server, dict) or server.keys() != {"enabled"} or server["enabled"] is not False:
             continue
         settings = [index for index in range(start + 1, end) if active[index]]
         if len(settings) != 1 or not re.fullmatch(r"enabled\s*=\s*false", active[settings[0]]):
@@ -509,7 +506,8 @@ def migrate_legacy_worker_mcp_stubs(profile: Path) -> list[str]:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix="worker.config.", delete=False) as staged:
             staged_path = Path(staged.name)
         try:
-            staged_path.write_bytes("".join(lines).encode("utf-8"))
+            encoding = "utf-8-sig" if original.startswith(BOM_UTF8) else "utf-8"
+            staged_path.write_bytes("".join(lines).encode(encoding))
             shutil.copymode(target, staged_path)
             if target.read_bytes() != original:
                 raise RuntimeError(f"{profile} changed during migration. Run the installer again.")

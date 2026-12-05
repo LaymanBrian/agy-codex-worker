@@ -42,10 +42,8 @@ class ProfileAndForkTests(unittest.TestCase):
         return manager
 
     def test_shipped_profile_passes_codex_validation(self):
-        if worker.tomllib is None:
-            self.skipTest("TOML inspection requires tomllib")
         contents = ROOT / "profiles" / "worker.config.toml"
-        parsed = worker.tomllib.loads(contents.read_text(encoding="utf-8"))
+        parsed = worker.parse_toml(contents.read_bytes())
         for server in parsed.get("mcp_servers", {}).values():
             self.assertTrue(server.get("command") or server.get("url"))
         codex = shutil.which("codex")
@@ -88,21 +86,21 @@ class ProfileAndForkTests(unittest.TestCase):
         self.assertEqual(install.migrate_legacy_worker_mcp_stubs(self.profile), [])
 
     def test_migration_preserves_valid_or_customized_servers_on_python_310(self):
+        parser_globals = install._worker_toml_parser().__globals__
         for custom in (
             'command = "custom.cmd"\n',
             'url = "http://localhost:8080/mcp"\n',
             'startup_timeout_sec = 15\n',
             '[mcp_servers."computer-use".env]\nCUSTOM = "value"\n',
         ):
-            with self.subTest(custom=custom), patch.object(install, "tomllib", None):
+            with self.subTest(custom=custom), patch.dict(parser_globals, tomllib=None, tomli=None):
                 valid = '[mcp_servers.computer-use]\nenabled = false\n' + custom
                 self.profile.write_text(
-                    valid + "\n[mcp_servers.node_repl]\nenabled = false\n", encoding="utf-8",
+                    valid + "\n[mcp_servers.node_repl]\nenabled = false\n", encoding="utf-8-sig",
                 )
                 self.assertEqual(install.migrate_legacy_worker_mcp_stubs(self.profile), ["node_repl"])
-                self.assertEqual(self.profile.read_text(encoding="utf-8"), valid + "\n")
+                self.assertEqual(self.profile.read_bytes(), (valid + "\n").encode("utf-8-sig"))
 
-    @unittest.skipIf(worker.tomllib is None, "TOML inspection requires tomllib")
     def test_profile_overrides_target_only_inherited_servers_with_transport(self):
         (self.root / "config.toml").write_text(
             '[mcp_servers.computer-use]\ncommand = "server"\n'
@@ -116,30 +114,33 @@ class ProfileAndForkTests(unittest.TestCase):
         )
         self.profile.write_text('[mcp_servers.opt_in]\nenabled = true\n', encoding="utf-8")
         cmd = [str(self.binary), "exec"]
-        worker.append_codex_flags(
-            cmd, argparse.Namespace(model=None, effort=None), self.root, self.root / "output.json",
-            config_mode="profile", codex_home=self.root, sandbox="read-only", allow_ephemeral=False,
-            allow_schema=False, allow_extra_dirs=False, allow_search=False, allow_json=True, check_git=False,
-        )
+        with patch.multiple(worker, tomllib=None, tomli=None):
+            worker.append_codex_flags(
+                cmd, argparse.Namespace(model=None, effort=None), self.root, self.root / "output.json",
+                config_mode="profile", codex_home=self.root, sandbox="read-only", allow_ephemeral=False,
+                allow_schema=False, allow_extra_dirs=False, allow_search=False, allow_json=True, check_git=False,
+            )
         self.assertIn("worker", cmd)
         self.assertEqual(
             [arg for arg in cmd if arg.startswith("mcp_servers.")],
             ["mcp_servers.computer-use.enabled=false", "mcp_servers.node_repl.enabled=false"],
         )
 
-    def test_python_310_profile_fallback_is_visible_in_mcp_tool(self):
+    def test_mcp_starts_isolated_with_bundled_toml_backend(self):
+        (self.root / "config.toml").write_text('model = "config-model"\n', encoding="utf-8-sig")
         manager = self.manager()
         with (
-            patch.object(worker, "tomllib", None),
+            patch.multiple(worker, tomllib=None, tomli=None),
             patch.object(manager, "_get_codex_bin", return_value=str(self.binary)),
-            patch.object(mcp_server.threading, "Thread"),
+            patch.object(mcp_server.threading, "Thread") as thread,
         ):
             reply = mcp_server.McpServer(manager)._call_tool(
                 "start_codex_task", {"prompt": "Check", "cwd": str(self.root)},
             )
-        self.assertEqual(reply["structuredContent"]["config_mode"], "profile")
-        self.assertIn("Python < 3.11", reply["structuredContent"]["config_note"])
-        self.assertIn("profile mode", reply["content"][0]["text"])
+        self.assertEqual(reply["structuredContent"]["config_mode"], "isolated")
+        self.assertEqual(reply["structuredContent"]["model"], "config-model")
+        self.assertNotIn("config_note", reply["structuredContent"])
+        self.assertIn("--ignore-user-config", thread.call_args.kwargs["args"][1])
 
     def test_fork_probe_caches_by_executable_and_file_signature(self):
         env = worker.build_exec_env()

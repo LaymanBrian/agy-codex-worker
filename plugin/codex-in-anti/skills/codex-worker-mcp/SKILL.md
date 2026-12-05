@@ -28,8 +28,8 @@ Main agents call `call_mcp_tool` directly using the inline Quick Schemas in `AGE
      - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
      - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
    - `start_codex_task` returns immediately (~50ms) with a `run_id` and mounts the live inline process viewer in the conversation.
-   - Estimate task duration at dispatch. Set `wait_codex_task(timeout=...)` up to 150s per Antigravity call. For clearly multi-minute work, use one deferred bounded check if the host exposes `schedule`.
-   - On `wait_timed_out: true` with `status: "running"`, reassess the remaining time using `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, `changed_files`, and `suggested_next_wait_sec`. Keep waiting on the same `run_id`. Silence during reasoning alone does not indicate a stall. The inline card shows progress, so omit `update_focus`.
+   - The Main Model calls `wait_codex_task({ run_id })` directly in the main chat for each new run. Omit `timeout` on the first wait to use `default_timeout_sec` (normally 150s). Keep the inline `start_codex_task` card expanded and read the full MCP responses. Omit `update_focus`.
+   - On `wait_timed_out: true` with `status: "running"`, estimate remaining time from `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, and `changed_files`. Wait on the same run for `max(default_timeout_sec, estimated_remaining)` in sequential `wait_codex_task` calls of at most `max_timeout_sec` (150s at most). Reassess after each budget and stop early on terminal status. Silence during reasoning alone does not indicate a stall.
    - For justified parallel batches, start independent workers first, then wait on each `run_id`. Avoid duplicating active work and serialize conflicting edits within a checkout. Use separate worktrees for overlapping parallel writes and delegate integration.
 3. **Cache-Optimal Session Dispatch (`cold` vs `resume` vs `fork`)**:
    - Every run persists its session by default (`persist: true`) and returns a `session_id`.

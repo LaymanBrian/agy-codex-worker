@@ -4,8 +4,7 @@
 Features:
 - Resolves the `codex` binary across macOS, Linux, and Windows (including non-login shells).
 - Whitelist-isolated config mode (`--config-mode isolated`, default) via `--ignore-user-config`:
-  keeps `$CODEX_HOME/auth.json` and extracts only model, provider, reasoning, and proxy settings
-  without loading desktop plugins, MCP servers, hooks, memories, or chronicle.
+  keeps `$CODEX_HOME/auth.json` and forwards allowlisted worker settings and reviewed Taste hooks.
 - Streams real-time progress milestones to stderr from `codex exec --json` while keeping stdout pure JSON.
 - Supports isolated Git worktrees (`--worktree [NAME]`) for safe parallel workers.
 - Enforces explicit sandbox mode (`workspace-write` or `read-only`) and structured JSON handoffs.
@@ -38,12 +37,17 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from stat import S_ISREG
-from typing import Any, BinaryIO, Iterable, Iterator, NamedTuple
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple
 
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+    tomllib = None
+
+try:
+    import tomli
+except ModuleNotFoundError:
+    tomli = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -94,10 +98,6 @@ DEFAULT_DEVELOPER_INSTRUCTIONS = (
 SENSITIVE_KEY_PATTERN = re.compile(
     r"(api_?key|bearer|secret|password|authorization|cookie|credential|_token$|^token$)",
     re.IGNORECASE,
-)
-PROFILE_FALLBACK_NOTE = (
-    "Python < 3.11 lacks tomllib. Using profile mode without automatic inherited MCP disabling. "
-    "Use Python 3.11 or newer for isolated mode."
 )
 MIN_CODEX_FORK_VERSION = "0.148.0"
 _CODEX_PROBE_CACHE: dict[tuple, subprocess.CompletedProcess[str]] = {}
@@ -644,17 +644,26 @@ def read_prompt(prompt: str | None, prompt_file: str | None) -> str:
     raise ValueError("A prompt is required via --prompt, --prompt-file, or stdin.")
 
 
+def parse_toml(data: bytes) -> dict[str, Any]:
+    """Parse UTF-8 TOML, including TOML 1.1 inline tables."""
+    source = data.decode("utf-8-sig")
+    backend = tomllib or tomli
+    if backend is not None:
+        try:
+            return backend.loads(source)
+        except backend.TOMLDecodeError:
+            # Older backends reject TOML 1.1 inline-table syntax accepted by Codex.
+            pass
+    return _bundled_toml_loader()(source)
+
+
 def load_toml_file(path: Path) -> tuple[dict[str, Any], str | None]:
-    """Load a TOML file with `tomllib`, returning `(data, error_message)`."""
-    if not path.is_file():
-        return {}, None
-    if tomllib is None:
-        return {}, "Python < 3.11 lacks stdlib tomllib"
+    """Load optional TOML and report invalid or unreadable files by path."""
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-        return (data if isinstance(data, dict) else {}), None
-    except Exception as exc:
+        return parse_toml(path.read_bytes()), None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, RecursionError) as exc:
         return {}, f"Failed to parse {path}: {exc}"
 
 
@@ -708,6 +717,96 @@ def _flatten_toml_table(
                 recorded_keys.append(rel_key)
 
 
+def _config_table(config: dict[str, Any], *keys: str) -> dict[str, Any]:
+    for key in keys:
+        value = config.get(key)
+        if not isinstance(value, dict):
+            return {}
+        config = value
+    return config
+
+
+def _config_path(value: str, codex_home: Path) -> str:
+    expanded = os.path.expanduser(value)
+    path = Path(expanded)
+    if path.is_absolute() or PureWindowsPath(expanded).is_absolute():
+        return expanded
+    return str((codex_home / path).resolve())
+
+
+def _taste_hook_overrides(
+    base: dict[str, Any], worker: dict[str, Any], codex_home: Path
+) -> dict[str, Any]:
+    base_plugins = _config_table(base, "plugins")
+    worker_plugins = _config_table(worker, "plugins")
+    hooks = _config_table(base, "hooks", "state")
+    worker_hooks = _config_table(worker, "hooks", "state")
+    marketplaces: dict[str, Any] = {}
+    plugins: dict[str, Any] = {}
+    reviewed_hooks: dict[str, Any] = {}
+
+    for plugin_id in sorted(base_plugins.keys() | worker_plugins.keys()):
+        name, _, market_id = plugin_id.partition("@")
+        if name != "gpt-with-taste" or not market_id:
+            continue
+        if not isinstance(worker_plugins.get(plugin_id, base_plugins.get(plugin_id)), dict):
+            continue
+        plugin = _config_table(base_plugins, plugin_id) | _config_table(worker_plugins, plugin_id)
+        if plugin.get("enabled", True) is False:
+            continue
+        market = _config_table(base, "marketplaces", market_id) | _config_table(worker, "marketplaces", market_id)
+        source_type = market.get("source_type")
+        source = market.get("source")
+        if source_type not in ("local", "git") or not isinstance(source, str) or not source.strip():
+            continue
+
+        prefix = f"{plugin_id}:hooks/hooks.json:"
+        plugin_hooks = {}
+        for hook_id in sorted(hooks.keys() | worker_hooks.keys()):
+            if not hook_id.startswith(prefix):
+                continue
+            state = _config_table(hooks, hook_id) | _config_table(worker_hooks, hook_id)
+            if not isinstance(state.get("trusted_hash"), str) or not state["trusted_hash"]:
+                continue
+            record = {"trusted_hash": state["trusted_hash"]}
+            if isinstance(state.get("trusted_content_hash"), str):
+                record["trusted_content_hash"] = state["trusted_content_hash"]
+            if isinstance(state.get("enabled"), bool):
+                record["enabled"] = state["enabled"]
+            plugin_hooks[hook_id] = record
+        if any(record.get("enabled") is not False for record in plugin_hooks.values()):
+            market_override: dict[str, Any] = {
+                "source_type": source_type,
+                "source": _config_path(source, codex_home) if source_type == "local" else source,
+            }
+            if source_type == "git":
+                ref = market.get("ref")
+                if isinstance(ref, str):
+                    market_override["ref"] = ref
+                sparse_paths = market.get("sparse_paths")
+                if isinstance(sparse_paths, list) and all(isinstance(path, str) for path in sparse_paths):
+                    market_override["sparse_paths"] = sparse_paths
+            marketplaces[market_id] = market_override
+            plugins[plugin_id] = {"enabled": True}
+            reviewed_hooks.update(plugin_hooks)
+
+    base_features = _config_table(base, "features")
+    worker_features = _config_table(worker, "features")
+    features = base_features | worker_features
+    # The worker profile's features.hooks setting applies to native profile mode.
+    if not plugins or features.get("plugins") is False or base_features.get("hooks") is False:
+        return {"features.hooks": False}
+
+    # Codex splits CLI keys on dots even inside quotes. Keep source and hook IDs inside the values.
+    return {
+        "features.hooks": True,
+        "features.plugins": True,
+        "marketplaces": marketplaces,
+        "plugins": plugins,
+        "hooks.state": reviewed_hooks,
+    }
+
+
 def collect_isolated_overrides(
     codex_home: Path,
     *,
@@ -754,6 +853,9 @@ def collect_isolated_overrides(
 
     # Worker configuration takes precedence over the base configuration.
     for cfg in (base_cfg, worker_cfg):
+        model_instructions = cfg.get("model_instructions_file")
+        if isinstance(model_instructions, str) and model_instructions.strip():
+            overrides["model_instructions_file"] = _config_path(model_instructions, codex_home)
         feats = cfg.get("features")
         if isinstance(feats, dict):
             for key in ("shell_snapshot", *WINDOWS_SANDBOX_FEATURES):
@@ -770,6 +872,8 @@ def collect_isolated_overrides(
             for key in ("network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"):
                 if isinstance(workspace_policy.get(key), bool):
                     overrides[f"sandbox_workspace_write.{key}"] = workspace_policy[key]
+
+    overrides.update(_taste_hook_overrides(base_cfg, worker_cfg, codex_home))
 
     # Apply explicit CLI overrides for provider selection accuracy
     if cli_model:
@@ -820,6 +924,7 @@ def collect_isolated_overrides(
         "model": overrides.get("model"),
         "model_reasoning_effort": overrides.get("model_reasoning_effort"),
         "model_provider": active_provider,
+        "model_instructions_file": overrides.get("model_instructions_file"),
         "provider_keys": provider_keys,
         "env_set_keys": list(env_overrides),
         "whitelisted_keys": list(overrides.keys()),
@@ -827,19 +932,9 @@ def collect_isolated_overrides(
     return list(overrides.items()), meta
 
 
-def resolve_config_mode(requested_mode: str, no_worker_profile: bool, quiet: bool) -> str:
+def resolve_config_mode(requested_mode: str, no_worker_profile: bool, quiet: bool = False) -> str:
     """Resolve effective config mode (`isolated`, `profile`, or `inherit`)."""
-    if no_worker_profile:
-        return "inherit"
-    if requested_mode == "isolated" and tomllib is None:
-        if not quiet:
-            print(
-                f"[codex] warning: {PROFILE_FALLBACK_NOTE}",
-                file=sys.stderr,
-                flush=True,
-            )
-        return "profile"
-    return requested_mode
+    return "inherit" if no_worker_profile else requested_mode
 
 
 def parse_telemetry(log_text: str) -> dict[str, object]:
@@ -1265,8 +1360,6 @@ def check_resume_add_dir(exec_command: tuple[str, ...], cwd: Path) -> None:
 
 def inherited_mcp_disable_overrides(codex_home: Path) -> list[str]:
     """Disable inherited servers while respecting worker-specific server definitions."""
-    if tomllib is None:
-        return []
     base, base_error = load_toml_file(codex_home / "config.toml")
     worker, worker_error = load_toml_file(codex_home / "worker.config.toml")
     inherited = base.get("mcp_servers", {})
@@ -4247,16 +4340,15 @@ def run_doctor() -> int:
     checks: dict[str, dict[str, Any]] = {}
     all_required_ok = True
 
-    # 1. Python & tomllib
+    # 1. Python & TOML backend
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     checks["python"] = {
         "ok": sys.version_info >= (3, 10),
         "required": True,
         "version": py_ver,
         "tomllib_available": tomllib is not None,
+        "toml_backend": "tomllib" if tomllib is not None else "tomli" if tomli is not None else "bundled",
     }
-    if tomllib is None:
-        checks["python"]["warning"] = PROFILE_FALLBACK_NOTE
     if not checks["python"]["ok"]:
         all_required_ok = False
 
@@ -4305,20 +4397,14 @@ def run_doctor() -> int:
     # 4. config.toml & worker.config.toml + whitelisted summary
     base_cfg_path = codex_home / "config.toml"
     worker_cfg_path = codex_home / "worker.config.toml"
-    base_err = worker_err = None
-    if tomllib is not None:
-        _, base_err = load_toml_file(base_cfg_path)
-        _, worker_err = load_toml_file(worker_cfg_path)
-
     whitelist_summary: dict[str, Any] = {}
     whitelist_err: str | None = None
-    if tomllib is not None and not base_err and not worker_err:
-        try:
-            _, whitelist_summary = collect_isolated_overrides(codex_home)
-        except Exception as exc:
-            whitelist_err = str(exc)
+    try:
+        _, whitelist_summary = collect_isolated_overrides(codex_home)
+    except (RuntimeError, OSError, ValueError) as exc:
+        whitelist_err = str(exc)
 
-    config_ok = (base_err is None) and (worker_err is None) and (whitelist_err is None)
+    config_ok = whitelist_err is None
     checks["config"] = {
         "ok": config_ok,
         "required": True,
@@ -4326,7 +4412,7 @@ def run_doctor() -> int:
         "config_toml_exists": base_cfg_path.is_file(),
         "worker_config_exists": worker_cfg_path.is_file(),
         "whitelisted_summary": whitelist_summary,
-        "error": base_err or worker_err or whitelist_err,
+        "error": whitelist_err,
     }
     if not config_ok:
         all_required_ok = False
@@ -4398,7 +4484,7 @@ def run_doctor() -> int:
 
     report = {
         "ok": all_required_ok,
-        "recommended_config_mode": "isolated" if tomllib is not None else "profile",
+        "recommended_config_mode": "isolated",
         "checks": checks,
     }
     if os.name == "nt":
@@ -4650,10 +4736,7 @@ def main() -> int:
         "output.txt" if args.raw or args.subcommand == "review" else "output.json"
     )
 
-    effective_config_mode = resolve_config_mode(
-        args.config_mode, args.no_worker_profile, args.quiet
-    )
-    config_note = PROFILE_FALLBACK_NOTE if args.config_mode == "isolated" and effective_config_mode == "profile" else None
+    effective_config_mode = resolve_config_mode(args.config_mode, args.no_worker_profile)
     worktree_info: dict[str, str] | None = None
     cwd = initial_cwd
     if args.subcommand in ("exec", "fork") and args.worktree is not None:
@@ -4801,7 +4884,6 @@ def main() -> int:
                 "conversation_title": conv_title,
                 "mode": args.mode,
                 "config_mode": effective_config_mode,
-                "config_note": config_note,
                 "model": fallback_model,
                 "effort": fallback_effort,
                 "prompt": prompt_text,
@@ -4837,8 +4919,6 @@ def main() -> int:
         codex_argv_prefix=command,
     )
     summary["config_mode"] = effective_config_mode
-    if config_note:
-        summary["config_note"] = config_note
     if args.subcommand == "fork":
         summary["fork_from_session_id"] = args.session_id
     if worktree_info is not None:
@@ -4850,6 +4930,797 @@ def main() -> int:
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["ok"] else 1
+
+
+# Bundled from CPython 3.12.2 tomllib, with its modules combined, the unused
+# binary-file API removed, EOF coordinates, and TOML 1.1 inline tables.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2021 Taneli Hukkinen
+# Licensed to PSF under a Contributor Agreement.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+@lru_cache(maxsize=1)
+def _bundled_toml_loader() -> Callable[[str], dict[str, Any]]:
+    """Initialize the bundled parser only when neither TOML module is available."""
+    import string
+    from datetime import time, timezone, tzinfo
+    from types import MappingProxyType
+
+    ParseFloat = Callable[[str], Any]
+    Key = tuple[str, ...]
+    Pos = int
+
+    # E.g.
+    # - 00:32:00.999999
+    # - 00:32:00
+    _TIME_RE_STR = r"([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?"
+
+    RE_NUMBER = re.compile(
+        r"""
+    0
+    (?:
+        x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*   # hex
+        |
+        b[01](?:_?[01])*                 # bin
+        |
+        o[0-7](?:_?[0-7])*               # oct
+    )
+    |
+    [+-]?(?:0|[1-9](?:_?[0-9])*)         # dec, integer part
+    (?P<floatpart>
+        (?:\.[0-9](?:_?[0-9])*)?         # optional fractional part
+        (?:[eE][+-]?[0-9](?:_?[0-9])*)?  # optional exponent part
+    )
+    """,
+        flags=re.VERBOSE,
+    )
+    RE_LOCALTIME = re.compile(_TIME_RE_STR)
+    RE_DATETIME = re.compile(
+        rf"""
+    ([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])  # date, e.g. 1988-10-27
+    (?:
+        [Tt ]
+        {_TIME_RE_STR}
+        (?:([Zz])|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))?  # optional time offset
+    )?
+    """,
+        flags=re.VERBOSE,
+    )
+
+
+    def match_to_datetime(match: re.Match) -> datetime | date:
+        """Convert a `RE_DATETIME` match to `datetime.datetime` or `datetime.date`.
+
+        Raises ValueError if the match does not correspond to a valid date
+        or datetime.
+        """
+        (
+            year_str,
+            month_str,
+            day_str,
+            hour_str,
+            minute_str,
+            sec_str,
+            micros_str,
+            zulu_time,
+            offset_sign_str,
+            offset_hour_str,
+            offset_minute_str,
+        ) = match.groups()
+        year, month, day = int(year_str), int(month_str), int(day_str)
+        if hour_str is None:
+            return date(year, month, day)
+        hour, minute, sec = int(hour_str), int(minute_str), int(sec_str)
+        micros = int(micros_str.ljust(6, "0")) if micros_str else 0
+        if offset_sign_str:
+            tz: tzinfo | None = cached_tz(
+                offset_hour_str, offset_minute_str, offset_sign_str
+            )
+        elif zulu_time:
+            tz = timezone.utc
+        else:  # local date-time
+            tz = None
+        return datetime(year, month, day, hour, minute, sec, micros, tzinfo=tz)
+
+
+    @lru_cache(maxsize=None)
+    def cached_tz(hour_str: str, minute_str: str, sign_str: str) -> timezone:
+        sign = 1 if sign_str == "+" else -1
+        return timezone(
+            timedelta(
+                hours=sign * int(hour_str),
+                minutes=sign * int(minute_str),
+            )
+        )
+
+
+    def match_to_localtime(match: re.Match) -> time:
+        hour_str, minute_str, sec_str, micros_str = match.groups()
+        micros = int(micros_str.ljust(6, "0")) if micros_str else 0
+        return time(int(hour_str), int(minute_str), int(sec_str), micros)
+
+
+    def match_to_number(match: re.Match, parse_float: ParseFloat) -> Any:
+        if match.group("floatpart"):
+            return parse_float(match.group())
+        return int(match.group(), 0)
+
+
+    ASCII_CTRL = frozenset(chr(i) for i in range(32)) | frozenset(chr(127))
+
+    # Neither of these sets include quotation mark or backslash. They are
+    # currently handled as separate cases in the parser functions.
+    ILLEGAL_BASIC_STR_CHARS = ASCII_CTRL - frozenset("\t")
+    ILLEGAL_MULTILINE_BASIC_STR_CHARS = ASCII_CTRL - frozenset("\t\n")
+
+    ILLEGAL_LITERAL_STR_CHARS = ILLEGAL_BASIC_STR_CHARS
+    ILLEGAL_MULTILINE_LITERAL_STR_CHARS = ILLEGAL_MULTILINE_BASIC_STR_CHARS
+
+    ILLEGAL_COMMENT_CHARS = ILLEGAL_BASIC_STR_CHARS
+
+    TOML_WS = frozenset(" \t")
+    TOML_WS_AND_NEWLINE = TOML_WS | frozenset("\n")
+    BARE_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "-_")
+    KEY_INITIAL_CHARS = BARE_KEY_CHARS | frozenset("\"'")
+    HEXDIGIT_CHARS = frozenset(string.hexdigits)
+
+    BASIC_STR_ESCAPE_REPLACEMENTS = MappingProxyType(
+        {
+            "\\b": "\u0008",  # backspace
+            "\\t": "\u0009",  # tab
+            "\\n": "\u000A",  # linefeed
+            "\\f": "\u000C",  # form feed
+            "\\r": "\u000D",  # carriage return
+            '\\"': "\u0022",  # quote
+            "\\\\": "\u005C",  # backslash
+        }
+    )
+
+
+    class TOMLDecodeError(ValueError):
+        """An error raised if a document is not valid TOML."""
+
+
+    def loads(s: str, /, *, parse_float: ParseFloat = float) -> dict[str, Any]:  # noqa: C901
+        """Parse TOML from a string."""
+
+        # The spec allows converting "\r\n" to "\n", even in string
+        # literals. Let's do so to simplify parsing.
+        src = s.replace("\r\n", "\n")
+        pos = 0
+        out = Output(NestedDict(), Flags())
+        header: Key = ()
+        parse_float = make_safe_parse_float(parse_float)
+
+        # Parse one statement at a time
+        # (typically means one line in TOML source)
+        while True:
+            # 1. Skip line leading whitespace
+            pos = skip_chars(src, pos, TOML_WS)
+
+            # 2. Parse rules. Expect one of the following:
+            #    - end of file
+            #    - end of line
+            #    - comment
+            #    - key/value pair
+            #    - append dict to list (and move to its namespace)
+            #    - create dict (and move to its namespace)
+            # Skip trailing whitespace when applicable.
+            try:
+                char = src[pos]
+            except IndexError:
+                break
+            if char == "\n":
+                pos += 1
+                continue
+            if char in KEY_INITIAL_CHARS:
+                pos = key_value_rule(src, pos, out, header, parse_float)
+                pos = skip_chars(src, pos, TOML_WS)
+            elif char == "[":
+                try:
+                    second_char: str | None = src[pos + 1]
+                except IndexError:
+                    second_char = None
+                out.flags.finalize_pending()
+                if second_char == "[":
+                    pos, header = create_list_rule(src, pos, out)
+                else:
+                    pos, header = create_dict_rule(src, pos, out)
+                pos = skip_chars(src, pos, TOML_WS)
+            elif char != "#":
+                raise suffixed_err(src, pos, "Invalid statement")
+
+            # 3. Skip comment
+            pos = skip_comment(src, pos)
+
+            # 4. Expect end of line or end of file
+            try:
+                char = src[pos]
+            except IndexError:
+                break
+            if char != "\n":
+                raise suffixed_err(
+                    src, pos, "Expected newline or end of document after a statement"
+                )
+            pos += 1
+
+        return out.data.dict
+
+
+    class Flags:
+        """Flags that map to parsed keys/namespaces."""
+
+        # Marks an immutable namespace (inline array or inline table).
+        FROZEN = 0
+        # Marks a nest that has been explicitly created and can no longer
+        # be opened using the "[table]" syntax.
+        EXPLICIT_NEST = 1
+
+        def __init__(self) -> None:
+            self._flags: dict[str, dict] = {}
+            self._pending_flags: set[tuple[Key, int]] = set()
+
+        def add_pending(self, key: Key, flag: int) -> None:
+            self._pending_flags.add((key, flag))
+
+        def finalize_pending(self) -> None:
+            for key, flag in self._pending_flags:
+                self.set(key, flag, recursive=False)
+            self._pending_flags.clear()
+
+        def unset_all(self, key: Key) -> None:
+            cont = self._flags
+            for k in key[:-1]:
+                if k not in cont:
+                    return
+                cont = cont[k]["nested"]
+            cont.pop(key[-1], None)
+
+        def set(self, key: Key, flag: int, *, recursive: bool) -> None:  # noqa: A003
+            cont = self._flags
+            key_parent, key_stem = key[:-1], key[-1]
+            for k in key_parent:
+                if k not in cont:
+                    cont[k] = {"flags": set(), "recursive_flags": set(), "nested": {}}
+                cont = cont[k]["nested"]
+            if key_stem not in cont:
+                cont[key_stem] = {"flags": set(), "recursive_flags": set(), "nested": {}}
+            cont[key_stem]["recursive_flags" if recursive else "flags"].add(flag)
+
+        def is_(self, key: Key, flag: int) -> bool:
+            if not key:
+                return False  # document root has no flags
+            cont = self._flags
+            for k in key[:-1]:
+                if k not in cont:
+                    return False
+                inner_cont = cont[k]
+                if flag in inner_cont["recursive_flags"]:
+                    return True
+                cont = inner_cont["nested"]
+            key_stem = key[-1]
+            if key_stem in cont:
+                cont = cont[key_stem]
+                return flag in cont["flags"] or flag in cont["recursive_flags"]
+            return False
+
+
+    class NestedDict:
+        def __init__(self) -> None:
+            # The parsed content of the TOML document
+            self.dict: dict[str, Any] = {}
+
+        def get_or_create_nest(
+            self,
+            key: Key,
+            *,
+            access_lists: bool = True,
+        ) -> dict:
+            cont: Any = self.dict
+            for k in key:
+                if k not in cont:
+                    cont[k] = {}
+                cont = cont[k]
+                if access_lists and isinstance(cont, list):
+                    cont = cont[-1]
+                if not isinstance(cont, dict):
+                    raise KeyError("There is no nest behind this key")
+            return cont
+
+        def append_nest_to_list(self, key: Key) -> None:
+            cont = self.get_or_create_nest(key[:-1])
+            last_key = key[-1]
+            if last_key in cont:
+                list_ = cont[last_key]
+                if not isinstance(list_, list):
+                    raise KeyError("An object other than list found behind this key")
+                list_.append({})
+            else:
+                cont[last_key] = [{}]
+
+
+    class Output(NamedTuple):
+        data: NestedDict
+        flags: Flags
+
+
+    def skip_chars(src: str, pos: Pos, chars: Iterable[str]) -> Pos:
+        try:
+            while src[pos] in chars:
+                pos += 1
+        except IndexError:
+            pass
+        return pos
+
+
+    def skip_until(
+        src: str,
+        pos: Pos,
+        expect: str,
+        *,
+        error_on: frozenset[str],
+        error_on_eof: bool,
+    ) -> Pos:
+        try:
+            new_pos = src.index(expect, pos)
+        except ValueError:
+            new_pos = len(src)
+            if error_on_eof:
+                raise suffixed_err(src, new_pos, f"Expected {expect!r}") from None
+
+        if not error_on.isdisjoint(src[pos:new_pos]):
+            while src[pos] not in error_on:
+                pos += 1
+            raise suffixed_err(src, pos, f"Found invalid character {src[pos]!r}")
+        return new_pos
+
+
+    def skip_comment(src: str, pos: Pos) -> Pos:
+        try:
+            char: str | None = src[pos]
+        except IndexError:
+            char = None
+        if char == "#":
+            return skip_until(
+                src, pos + 1, "\n", error_on=ILLEGAL_COMMENT_CHARS, error_on_eof=False
+            )
+        return pos
+
+
+    def skip_comments_and_ws(src: str, pos: Pos) -> Pos:
+        while True:
+            pos_before_skip = pos
+            pos = skip_chars(src, pos, TOML_WS_AND_NEWLINE)
+            pos = skip_comment(src, pos)
+            if pos == pos_before_skip:
+                return pos
+
+
+    def create_dict_rule(src: str, pos: Pos, out: Output) -> tuple[Pos, Key]:
+        pos += 1  # Skip "["
+        pos = skip_chars(src, pos, TOML_WS)
+        pos, key = parse_key(src, pos)
+
+        if out.flags.is_(key, Flags.EXPLICIT_NEST) or out.flags.is_(key, Flags.FROZEN):
+            raise suffixed_err(src, pos, f"Cannot declare {key} twice")
+        out.flags.set(key, Flags.EXPLICIT_NEST, recursive=False)
+        try:
+            out.data.get_or_create_nest(key)
+        except KeyError:
+            raise suffixed_err(src, pos, "Cannot overwrite a value") from None
+
+        if not src.startswith("]", pos):
+            raise suffixed_err(src, pos, "Expected ']' at the end of a table declaration")
+        return pos + 1, key
+
+
+    def create_list_rule(src: str, pos: Pos, out: Output) -> tuple[Pos, Key]:
+        pos += 2  # Skip "[["
+        pos = skip_chars(src, pos, TOML_WS)
+        pos, key = parse_key(src, pos)
+
+        if out.flags.is_(key, Flags.FROZEN):
+            raise suffixed_err(src, pos, f"Cannot mutate immutable namespace {key}")
+        # Free the namespace now that it points to another empty list item...
+        out.flags.unset_all(key)
+        # ...but this key precisely is still prohibited from table declaration
+        out.flags.set(key, Flags.EXPLICIT_NEST, recursive=False)
+        try:
+            out.data.append_nest_to_list(key)
+        except KeyError:
+            raise suffixed_err(src, pos, "Cannot overwrite a value") from None
+
+        if not src.startswith("]]", pos):
+            raise suffixed_err(src, pos, "Expected ']]' at the end of an array declaration")
+        return pos + 2, key
+
+
+    def key_value_rule(
+        src: str, pos: Pos, out: Output, header: Key, parse_float: ParseFloat
+    ) -> Pos:
+        pos, key, value = parse_key_value_pair(src, pos, parse_float)
+        key_parent, key_stem = key[:-1], key[-1]
+        abs_key_parent = header + key_parent
+
+        relative_path_cont_keys = (header + key[:i] for i in range(1, len(key)))
+        for cont_key in relative_path_cont_keys:
+            # Check that dotted key syntax does not redefine an existing table
+            if out.flags.is_(cont_key, Flags.EXPLICIT_NEST):
+                raise suffixed_err(src, pos, f"Cannot redefine namespace {cont_key}")
+            # Containers in the relative path can't be opened with the table syntax or
+            # dotted key/value syntax in following table sections.
+            out.flags.add_pending(cont_key, Flags.EXPLICIT_NEST)
+
+        if out.flags.is_(abs_key_parent, Flags.FROZEN):
+            raise suffixed_err(
+                src, pos, f"Cannot mutate immutable namespace {abs_key_parent}"
+            )
+
+        try:
+            nest = out.data.get_or_create_nest(abs_key_parent)
+        except KeyError:
+            raise suffixed_err(src, pos, "Cannot overwrite a value") from None
+        if key_stem in nest:
+            raise suffixed_err(src, pos, "Cannot overwrite a value")
+        # Mark inline table and array namespaces recursively immutable
+        if isinstance(value, (dict, list)):
+            out.flags.set(header + key, Flags.FROZEN, recursive=True)
+        nest[key_stem] = value
+        return pos
+
+
+    def parse_key_value_pair(
+        src: str, pos: Pos, parse_float: ParseFloat
+    ) -> tuple[Pos, Key, Any]:
+        pos, key = parse_key(src, pos)
+        try:
+            char: str | None = src[pos]
+        except IndexError:
+            char = None
+        if char != "=":
+            raise suffixed_err(src, pos, "Expected '=' after a key in a key/value pair")
+        pos += 1
+        pos = skip_chars(src, pos, TOML_WS)
+        pos, value = parse_value(src, pos, parse_float)
+        return pos, key, value
+
+
+    def parse_key(src: str, pos: Pos) -> tuple[Pos, Key]:
+        pos, key_part = parse_key_part(src, pos)
+        key: Key = (key_part,)
+        pos = skip_chars(src, pos, TOML_WS)
+        while True:
+            try:
+                char: str | None = src[pos]
+            except IndexError:
+                char = None
+            if char != ".":
+                return pos, key
+            pos += 1
+            pos = skip_chars(src, pos, TOML_WS)
+            pos, key_part = parse_key_part(src, pos)
+            key += (key_part,)
+            pos = skip_chars(src, pos, TOML_WS)
+
+
+    def parse_key_part(src: str, pos: Pos) -> tuple[Pos, str]:
+        try:
+            char: str | None = src[pos]
+        except IndexError:
+            char = None
+        if char in BARE_KEY_CHARS:
+            start_pos = pos
+            pos = skip_chars(src, pos, BARE_KEY_CHARS)
+            return pos, src[start_pos:pos]
+        if char == "'":
+            return parse_literal_str(src, pos)
+        if char == '"':
+            return parse_one_line_basic_str(src, pos)
+        raise suffixed_err(src, pos, "Invalid initial character for a key part")
+
+
+    def parse_one_line_basic_str(src: str, pos: Pos) -> tuple[Pos, str]:
+        pos += 1
+        return parse_basic_str(src, pos, multiline=False)
+
+
+    def parse_array(src: str, pos: Pos, parse_float: ParseFloat) -> tuple[Pos, list]:
+        pos += 1
+        array: list = []
+
+        pos = skip_comments_and_ws(src, pos)
+        if src.startswith("]", pos):
+            return pos + 1, array
+        while True:
+            pos, val = parse_value(src, pos, parse_float)
+            array.append(val)
+            pos = skip_comments_and_ws(src, pos)
+
+            c = src[pos : pos + 1]
+            if c == "]":
+                return pos + 1, array
+            if c != ",":
+                raise suffixed_err(src, pos, "Unclosed array")
+            pos += 1
+
+            pos = skip_comments_and_ws(src, pos)
+            if src.startswith("]", pos):
+                return pos + 1, array
+
+
+    def parse_inline_table(src: str, pos: Pos, parse_float: ParseFloat) -> tuple[Pos, dict]:
+        pos += 1
+        nested_dict = NestedDict()
+        flags = Flags()
+
+        pos = skip_comments_and_ws(src, pos)
+        if src.startswith("}", pos):
+            return pos + 1, nested_dict.dict
+        while True:
+            pos, key, value = parse_key_value_pair(src, pos, parse_float)
+            key_parent, key_stem = key[:-1], key[-1]
+            if flags.is_(key, Flags.FROZEN):
+                raise suffixed_err(src, pos, f"Cannot mutate immutable namespace {key}")
+            try:
+                nest = nested_dict.get_or_create_nest(key_parent, access_lists=False)
+            except KeyError:
+                raise suffixed_err(src, pos, "Cannot overwrite a value") from None
+            if key_stem in nest:
+                raise suffixed_err(src, pos, f"Duplicate inline table key {key_stem!r}")
+            nest[key_stem] = value
+            pos = skip_comments_and_ws(src, pos)
+            c = src[pos : pos + 1]
+            if c == "}":
+                return pos + 1, nested_dict.dict
+            if c != ",":
+                raise suffixed_err(src, pos, "Unclosed inline table")
+            if isinstance(value, (dict, list)):
+                flags.set(key, Flags.FROZEN, recursive=True)
+            pos = skip_comments_and_ws(src, pos + 1)
+            if src.startswith("}", pos):
+                return pos + 1, nested_dict.dict
+
+
+    def parse_basic_str_escape(
+        src: str, pos: Pos, *, multiline: bool = False
+    ) -> tuple[Pos, str]:
+        escape_id = src[pos : pos + 2]
+        pos += 2
+        if multiline and escape_id in {"\\ ", "\\\t", "\\\n"}:
+            # Skip whitespace until next non-whitespace character or end of
+            # the doc. Error if non-whitespace is found before newline.
+            if escape_id != "\\\n":
+                pos = skip_chars(src, pos, TOML_WS)
+                try:
+                    char = src[pos]
+                except IndexError:
+                    return pos, ""
+                if char != "\n":
+                    raise suffixed_err(src, pos, "Unescaped '\\' in a string")
+                pos += 1
+            pos = skip_chars(src, pos, TOML_WS_AND_NEWLINE)
+            return pos, ""
+        if escape_id == "\\u":
+            return parse_hex_char(src, pos, 4)
+        if escape_id == "\\U":
+            return parse_hex_char(src, pos, 8)
+        try:
+            return pos, BASIC_STR_ESCAPE_REPLACEMENTS[escape_id]
+        except KeyError:
+            raise suffixed_err(src, pos, "Unescaped '\\' in a string") from None
+
+
+    def parse_basic_str_escape_multiline(src: str, pos: Pos) -> tuple[Pos, str]:
+        return parse_basic_str_escape(src, pos, multiline=True)
+
+
+    def parse_hex_char(src: str, pos: Pos, hex_len: int) -> tuple[Pos, str]:
+        hex_str = src[pos : pos + hex_len]
+        if len(hex_str) != hex_len or not HEXDIGIT_CHARS.issuperset(hex_str):
+            raise suffixed_err(src, pos, "Invalid hex value")
+        pos += hex_len
+        hex_int = int(hex_str, 16)
+        if not is_unicode_scalar_value(hex_int):
+            raise suffixed_err(src, pos, "Escaped character is not a Unicode scalar value")
+        return pos, chr(hex_int)
+
+
+    def parse_literal_str(src: str, pos: Pos) -> tuple[Pos, str]:
+        pos += 1  # Skip starting apostrophe
+        start_pos = pos
+        pos = skip_until(
+            src, pos, "'", error_on=ILLEGAL_LITERAL_STR_CHARS, error_on_eof=True
+        )
+        return pos + 1, src[start_pos:pos]  # Skip ending apostrophe
+
+
+    def parse_multiline_str(src: str, pos: Pos, *, literal: bool) -> tuple[Pos, str]:
+        pos += 3
+        if src.startswith("\n", pos):
+            pos += 1
+
+        if literal:
+            delim = "'"
+            end_pos = skip_until(
+                src,
+                pos,
+                "'''",
+                error_on=ILLEGAL_MULTILINE_LITERAL_STR_CHARS,
+                error_on_eof=True,
+            )
+            result = src[pos:end_pos]
+            pos = end_pos + 3
+        else:
+            delim = '"'
+            pos, result = parse_basic_str(src, pos, multiline=True)
+
+        # Add at maximum two extra apostrophes/quotes if the end sequence
+        # is 4 or 5 chars long instead of just 3.
+        if not src.startswith(delim, pos):
+            return pos, result
+        pos += 1
+        if not src.startswith(delim, pos):
+            return pos, result + delim
+        pos += 1
+        return pos, result + (delim * 2)
+
+
+    def parse_basic_str(src: str, pos: Pos, *, multiline: bool) -> tuple[Pos, str]:
+        if multiline:
+            error_on = ILLEGAL_MULTILINE_BASIC_STR_CHARS
+            parse_escapes = parse_basic_str_escape_multiline
+        else:
+            error_on = ILLEGAL_BASIC_STR_CHARS
+            parse_escapes = parse_basic_str_escape
+        result = ""
+        start_pos = pos
+        while True:
+            try:
+                char = src[pos]
+            except IndexError:
+                raise suffixed_err(src, pos, "Unterminated string") from None
+            if char == '"':
+                if not multiline:
+                    return pos + 1, result + src[start_pos:pos]
+                if src.startswith('"""', pos):
+                    return pos + 3, result + src[start_pos:pos]
+                pos += 1
+                continue
+            if char == "\\":
+                result += src[start_pos:pos]
+                pos, parsed_escape = parse_escapes(src, pos)
+                result += parsed_escape
+                start_pos = pos
+                continue
+            if char in error_on:
+                raise suffixed_err(src, pos, f"Illegal character {char!r}")
+            pos += 1
+
+
+    def parse_value(  # noqa: C901
+        src: str, pos: Pos, parse_float: ParseFloat
+    ) -> tuple[Pos, Any]:
+        try:
+            char: str | None = src[pos]
+        except IndexError:
+            char = None
+
+        # IMPORTANT: order conditions based on speed of checking and likelihood
+
+        # Basic strings
+        if char == '"':
+            if src.startswith('"""', pos):
+                return parse_multiline_str(src, pos, literal=False)
+            return parse_one_line_basic_str(src, pos)
+
+        # Literal strings
+        if char == "'":
+            if src.startswith("'''", pos):
+                return parse_multiline_str(src, pos, literal=True)
+            return parse_literal_str(src, pos)
+
+        # Booleans
+        if char == "t":
+            if src.startswith("true", pos):
+                return pos + 4, True
+        if char == "f":
+            if src.startswith("false", pos):
+                return pos + 5, False
+
+        # Arrays
+        if char == "[":
+            return parse_array(src, pos, parse_float)
+
+        # Inline tables
+        if char == "{":
+            return parse_inline_table(src, pos, parse_float)
+
+        # Dates and times
+        datetime_match = RE_DATETIME.match(src, pos)
+        if datetime_match:
+            try:
+                datetime_obj = match_to_datetime(datetime_match)
+            except ValueError as e:
+                raise suffixed_err(src, pos, "Invalid date or datetime") from e
+            return datetime_match.end(), datetime_obj
+        localtime_match = RE_LOCALTIME.match(src, pos)
+        if localtime_match:
+            return localtime_match.end(), match_to_localtime(localtime_match)
+
+        # Integers and "normal" floats.
+        # The regex will greedily match any type starting with a decimal
+        # char, so needs to be located after handling of dates and times.
+        number_match = RE_NUMBER.match(src, pos)
+        if number_match:
+            return number_match.end(), match_to_number(number_match, parse_float)
+
+        # Special floats
+        first_three = src[pos : pos + 3]
+        if first_three in {"inf", "nan"}:
+            return pos + 3, parse_float(first_three)
+        first_four = src[pos : pos + 4]
+        if first_four in {"-inf", "+inf", "-nan", "+nan"}:
+            return pos + 4, parse_float(first_four)
+
+        raise suffixed_err(src, pos, "Invalid value")
+
+
+    def suffixed_err(src: str, pos: Pos, msg: str) -> TOMLDecodeError:
+        """Return a `TOMLDecodeError` where error message is suffixed with
+        coordinates in source."""
+
+        def coord_repr(src: str, pos: Pos) -> str:
+            line = src.count("\n", 0, pos) + 1
+            if line == 1:
+                column = pos + 1
+            else:
+                column = pos - src.rindex("\n", 0, pos)
+            return f"line {line}, column {column}"
+
+        return TOMLDecodeError(f"{msg} (at {coord_repr(src, pos)})")
+
+
+    def is_unicode_scalar_value(codepoint: int) -> bool:
+        return (0 <= codepoint <= 55295) or (57344 <= codepoint <= 1114111)
+
+
+    def make_safe_parse_float(parse_float: ParseFloat) -> ParseFloat:
+        """A decorator to make `parse_float` safe.
+
+        `parse_float` must not return dicts or lists, because these types
+        would be mixed with parsed TOML tables and arrays, thus confusing
+        the parser. The returned decorated callable raises `ValueError`
+        instead of returning illegal types.
+        """
+        # The default `float` callable never returns illegal types. Optimize it.
+        if parse_float is float:  # type: ignore[comparison-overlap]
+            return float
+
+        def safe_parse_float(float_str: str) -> Any:
+            float_value = parse_float(float_str)
+            if isinstance(float_value, (dict, list)):
+                raise ValueError("parse_float must not return dicts or lists")
+            return float_value
+
+        return safe_parse_float
+
+    return loads
 
 
 if __name__ == "__main__":

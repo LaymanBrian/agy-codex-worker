@@ -45,6 +45,13 @@ ALLOWED_EFFORTS = ("medium", "high")
 MAX_DIFF_LINES = 120
 MAX_DIFF_CHARS = 4500
 DIFF_TIMEOUT_SEC = 1.5
+ANTIGRAVITY_WAIT_MAX_TIMEOUT = 150
+WAIT_RETRY_HINT = (
+    "Omit timeout on the first wait. After a running timeout, estimate remaining time from progress "
+    "and wait on the same run_id "
+    "for max(default_timeout_sec, estimated_remaining) in chunks of up to max_timeout_sec each. "
+    "Reassess after that budget and stop early when the run reaches a terminal status."
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -55,7 +62,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _wait_limits() -> tuple[int, int]:
-    maximum = min(900, max(1, _env_int("CODEX_WAIT_MAX_TIMEOUT", 150)))
+    maximum = min(ANTIGRAVITY_WAIT_MAX_TIMEOUT, max(1, _env_int("CODEX_WAIT_MAX_TIMEOUT", 150)))
     default = min(maximum, max(1, _env_int("CODEX_WAIT_DEFAULT_TIMEOUT", 150)))
     return default, maximum
 
@@ -65,7 +72,7 @@ class InvalidWaitTimeout(ValueError):
 
 
 WAIT_PROGRESS_FIELDS = (
-    "elapsed_sec", "waited_sec", "effective_timeout_sec", "latest_seq", "event_count",
+    "elapsed_sec", "waited_sec", "default_timeout_sec", "max_timeout_sec", "latest_seq", "event_count",
     "idle_sec", "last_event_summary", "suggested_next_wait_sec",
 )
 
@@ -1048,14 +1055,7 @@ class RunManager:
             log_file = run_dir / "codex.log"
             output_file = run_dir / "output.json"
 
-            effective_config_mode = codex_run.resolve_config_mode(
-                requested_config_mode, no_worker_profile=False, quiet=True
-            )
-            config_note = (
-                codex_run.PROFILE_FALLBACK_NOTE
-                if requested_config_mode == "isolated" and effective_config_mode == "profile"
-                else None
-            )
+            effective_config_mode = codex_run.resolve_config_mode(requested_config_mode, no_worker_profile=False)
             codex_home = codex_run.get_codex_home()
 
             cwd = initial_cwd
@@ -1144,7 +1144,6 @@ class RunManager:
                 cwd=str(cwd),
                 mode=mode,
                 config_mode=effective_config_mode,
-                config_note=config_note,
                 model=resolved_model if isinstance(resolved_model, str) else None,
                 effort=resolved_effort,
                 prompt=prompt,
@@ -1632,18 +1631,19 @@ class RunManager:
             return self._with_current_usage(summary)
 
         elapsed = summary.get("elapsed_sec") or 0
-        suggested = min(maximum, max(15, int(elapsed / 2)))
+        suggested = max(15, int(elapsed / 2))
         if idle is not None and idle < 30:
-            suggested = min(maximum, max(suggested, timeout))
+            suggested = max(suggested, timeout)
         elif idle is not None and idle >= 60:
             suggested = min(suggested, 30)
         summary.update(
             wait_timed_out=True, waited_sec=round(time.monotonic() - started, 2),
+            default_timeout_sec=default, max_timeout_sec=maximum,
             latest_seq=seq, event_count=seq,
             idle_sec=round(max(0.0, idle), 2) if idle is not None else None,
             last_event_summary=_last_event_summary(event),
-            suggested_next_wait_sec=suggested,
-            hint="Assess elapsed time and recent activity, then continue waiting on this run_id.",
+            suggested_next_wait_sec=min(maximum, max(default, suggested)),
+            hint=WAIT_RETRY_HINT,
         )
         return self._without_usage_details(summary)
 
@@ -1930,10 +1930,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "name": "wait_codex_task",
         "title": "Wait for Codex Worker",
         "description": (
-            "Wait for a run started by start_codex_task to complete (up to timeout seconds, "
-            "150s by default to stay below Antigravity’s ~180s call limit) and return its "
-            "handoff result, changed_files, and a scoped diff summary when available. If "
-            "wait_timed_out=true with status='running', reassess progress and wait on the same run_id."
+            "Wait for a Codex worker handoff. " + WAIT_RETRY_HINT
         ),
         "inputSchema": {
             "type": "object",
@@ -1945,7 +1942,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "type": ["integer", "null"],
                     "default": 150,
                     "minimum": 1,
-                    "description": "Positive integer seconds, or null to use the default. Larger requests are clamped.",
+                    "description": "Omit on the first wait. Positive seconds, or null for the default. Larger requests are clamped.",
                 },
             },
         },
@@ -2122,12 +2119,12 @@ class McpServer:
                     timeout = tool["inputSchema"]["properties"]["timeout"]
                     timeout.update(
                         default=default,
-                        description=f"Positive integer seconds, or null for {default}s. Requests above {maximum}s are clamped.",
+                        description=f"Omit on the first wait. Positive integer seconds, or null for {default}s. "
+                        f"Requests above {maximum}s are clamped.",
                     )
                     tool["description"] = (
                         f"Wait up to {maximum}s per call ({default}s by default) for a worker handoff. "
-                        "On a running timeout, reassess progress and wait on the same run_id. "
-                        "Antigravity's usual transport limit is about 180s."
+                        + WAIT_RETRY_HINT
                     )
                     tools.append(tool)
                 result = {"tools": tools}
@@ -2204,7 +2201,7 @@ class McpServer:
             )
             text = (
                 f"run_id={state.run_id} mode={state.mode} cwd={state.cwd!r}{fork_note}. "
-                f"Call wait_codex_task(run_id={state.run_id!r}) next."
+                f"Call wait_codex_task(run_id={state.run_id!r}) next with timeout omitted."
             )
             if state.config_note:
                 text += f" {state.config_note}"

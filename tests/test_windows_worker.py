@@ -18,11 +18,6 @@ from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    tomllib = None
-
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "plugin" / "codex-in-anti" / "server"
 sys.path.insert(0, str(ROOT))
@@ -96,7 +91,6 @@ class WindowsWorkerTests(unittest.TestCase):
         self.assertEqual(close.call_count, 2)
         kill.assert_not_called()
 
-    @unittest.skipIf(tomllib is None, "isolated mode requires Python 3.11+")
     def test_isolated_configuration_round_trips_and_respects_sandbox_mode(self):
         (self.root / "config.toml").write_text(
             r"""
@@ -156,7 +150,7 @@ TEMP = 'D:\%LOCALAPPDATA% & temp'
                 redacted = worker.sanitize_command_for_meta(cmd, has_prompt=False)
                 self.assertIn('shell_environment_policy.set="<redacted>"', redacted)
                 self.assertNotIn(env_sets[0], redacted)
-                config = tomllib.loads("\n".join(overrides))
+                config = worker.parse_toml("\n".join(overrides).encode())
                 self.assertIn("--ignore-user-config", cmd)
                 self.assertEqual(cmd[cmd.index("-s") + 1], sandbox)
                 self.assertEqual(config["approval_policy"], "never")
@@ -169,6 +163,7 @@ TEMP = 'D:\%LOCALAPPDATA% & temp'
                     "experimental_windows_sandbox": True,
                     "elevated_windows_sandbox": False,
                     "windows_sandbox_service": False,
+                    "hooks": False,
                 })
                 self.assertEqual(config["shell_environment_policy"], {
                     "inherit": "all",
@@ -190,8 +185,8 @@ TEMP = 'D:\%LOCALAPPDATA% & temp'
                         "exclude_tmpdir_env_var": True,
                         "exclude_slash_tmp": False,
                     })
-        self.assertEqual(tomllib.loads(
-            f"{worker.to_toml_key('🔧.key')}={worker.to_toml_literal(chr(127))}"
+        self.assertEqual(worker.parse_toml(
+            f"{worker.to_toml_key('🔧.key')}={worker.to_toml_literal(chr(127))}".encode()
         ), {"🔧.key": chr(127)})
 
     def test_other_config_modes_also_force_approval_and_read_only(self):
