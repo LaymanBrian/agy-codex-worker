@@ -616,7 +616,7 @@ async function projectPickerPreservesFocusAndTracksTableSelection() {
   const calls = () => f.calls("get_codex_usage");
   const page = f.root.querySelector("#usage-page");
   const trigger = f.root.querySelector("#usage-project");
-  const listbox = f.root.querySelector("#usage-project-list");
+  const listbox = f.root.querySelector(".project-listbox");
   const active = () => f.dom.getElementById(trigger.getAttribute("aria-activedescendant"));
   const selector = "#usage-project";
 
@@ -625,6 +625,7 @@ async function projectPickerPreservesFocusAndTracksTableSelection() {
   assert.equal(trigger.getAttribute("aria-controls"), listbox.id);
   assert.equal(listbox.getAttribute("role"), "listbox");
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(listbox.hidden, true);
   assert.equal(f.root.querySelector("select"), null);
 
   replyUsage(f, calls()[0], 15);
@@ -636,7 +637,10 @@ async function projectPickerPreservesFocusAndTracksTableSelection() {
   page.scrollTop = 76;
   f.root.querySelector(".project-usage").scrollLeft = 31;
   f.click(selector);
-  assert.equal(listbox.querySelectorAll('[role="option"]').length, 5);
+  assert.equal(listbox.hidden, false);
+  const options = listbox.querySelectorAll('[role="option"]');
+  assert.equal(options.length, 5);
+  for (const option of options) assert.ok(option.classList.contains("project-option"), option.id);
   assert.equal(active().textContent.trim().startsWith("全部项目"), true);
   assert.match(listbox.innerHTML, /shared<\/span><span class="project-path">\/a\/shared/);
   assert.match(listbox.innerHTML, /shared<\/span><span class="project-path">\/b\/shared/);
@@ -665,6 +669,7 @@ async function projectPickerPreservesFocusAndTracksTableSelection() {
 
   f.key(selector, "Escape");
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(listbox.hidden, true);
   assert.equal(trigger.getAttribute("aria-activedescendant"), null);
   assert.equal(f.dom.activeElement, trigger);
   f.click(selector);
