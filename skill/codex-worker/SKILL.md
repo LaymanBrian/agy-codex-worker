@@ -9,7 +9,7 @@ description: >-
 
 # agy-codex-worker Delegation Skill
 
-Use this skill when Antigravity acts as the **orchestrator, code reviewer, and final verifier**, and delegates bounded execution tasks to OpenAI Codex CLI (`codex`).
+Use this skill to delegate bounded engineering and code review to the Codex Worker (`[Codex]`) through OpenAI Codex CLI (`codex`). The Main Model (`[Host]`) owns orchestration and sign-off.
 
 ## Core Architecture & Responsibilities
 
@@ -17,9 +17,9 @@ Use this skill when Antigravity acts as the **orchestrator, code reviewer, and f
    - If the `agy-codex-worker_codex_worker` MCP tools (`start_codex_task` + `wait_codex_task`) are present in your tool list, **always use them first** instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
    - Start tasks via the CLI only when MCP is unavailable or in terminal-only workflows. Use the CLI for diagnostics or for background `wait` on an existing MCP run; `wait` does not start Codex.
    - CLI runs via `codex_run.py` automatically stream live state to the shared agy-codex-worker MCP panel directory (pass `--no-panel-sync` to opt out).
-2. **Main agent owns orchestration, Code Review, and final verification**:
-   - Antigravity designs the task, reviews diffs, performs Code Review, and verifies tests/checks before reporting completion.
-   - Codex CLI acts strictly as an isolated, bounded execution worker (`exec` / `resume`), not as an autonomous reviewer replacing the main agent.
+2. **The Main Model owns orchestration and final verification**:
+   - The Main Model aligns scope, dispatches, checks the handoff against acceptance criteria, and runs required host-only checks.
+   - The Codex Worker handles discovery, detailed design, implementation, debugging, offline tests, and code review.
 3. **Always invoke the wrapper script when using CLI**: Use `~/.gemini/config/skills/codex-worker/scripts/codex_run.py` instead of raw `codex exec`. It automatically:
    - locates `codex` across macOS, Linux, and Windows (including non-login shells);
    - runs in **`isolated` whitelist mode** by default (`--ignore-user-config`), preserving `$CODEX_HOME/auth.json` and forwarding allowlisted model, provider, shell environment, and Windows sandbox settings. Workspace-write settings apply to write tasks;
@@ -30,8 +30,8 @@ Use this skill when Antigravity acts as the **orchestrator, code reviewer, and f
 
 ## When to Delegate vs. Handle Directly
 
-- **Delegate to Codex (`exec`)**: Self-contained module implementation, boilerplate/script generation, targeted bug fixes with clear repro steps, or parallelizable tasks using `--worktree`.
-- **Handle directly (Antigravity)**: Code Review, architectural decisions, trivial 1-2 line edits, quick file reads, or tasks requiring Antigravity-only tools (browser, MCP sidecars, user Q&A).
+- **Delegate to `[Codex]`**: Non-trivial or correctness-critical engineering and any edit spanning ≥2 files or >20 changed lines in total. Never split a large change to bypass delegation; if a direct edit crosses either limit, stop and hand it off.
+- **Handle directly on `[Host]`**: User alignment, high-level decisions, sign-off, genuinely trivial low-risk one-file tweaks (≤20 changed lines), and authorized host-only operations such as network installs, live services, or host E2E checks.
 
 ## Standard Commands
 
@@ -58,8 +58,8 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 ```
 The output JSON includes `worktree.path`, `worktree.branch`, and `worktree.cleanup_command`. Review the diff on that branch before merging or cherry-picking.
 
-### 3. Multi-Turn Task on the Same Module (Persist Session & Resume)
-Start with `--persist` so `session_id` is saved (use `resume` ONLY for sequential follow-ups on the SAME task/module — never reuse one `session_id` across distinct tasks like frontend and backend):
+### 3. Multi-Turn Task (Persist Session & Resume)
+Start with `--persist` when follow-up or recovery may be needed. Use `resume` for sequential follow-ups on the same task only; never reuse one `session_id` across distinct tasks:
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   -C "<workdir>" \
@@ -76,7 +76,7 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py resume \
 
 ### 4. Parallel Tasks (`exec` Cold vs. `fork` Fan-Out)
 - **Loosely coupled tasks (e.g., separate frontend & backend)**: launch independent `exec` runs directly (no shared `session_id` or `fork`), optionally with `--worktree` when touching overlapping files.
-- **Heavy shared foundation (shared schemas/APIs/monorepo conventions)**: first complete 1 read-only warmup `exec --persist` reading ONLY shared files to get `<base_session_id>`, then branch independent parallel workers via `fork` (optionally with `--worktree <name>`):
+- **Heavy shared foundation (shared schemas/APIs/monorepo conventions)**: first complete one `exec --mode read-only --persist` warmup scoped to shared files to get `<base_session_id>`, then fork independent write workers for initial implementation (optionally with `--worktree <name>`):
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py fork \
   -C "<workdir>" \
@@ -96,7 +96,7 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 - Switch config isolation mode: `--config-mode isolated|profile|inherit` (default: `isolated`)
 - Switch model: `-m <model_name>`
 - Adjust reasoning effort: `--effort low|medium|high|xhigh` (default inherited from `~/.codex/config.toml` / `worker.config.toml`)
-- Grant an extra writable directory for a write task: `--add-dir <dir>`. Resume requires a Codex CLI that accepts the option. On Windows, use native absolute paths for `-C` and `--add-dir`.
+- Grant an authorized extra writable directory for a write task: `--add-dir <dir>`. Pass it on resumes that need the directory only if the installed CLI supports it with resume. An unsupported flag is a CLI capability blocker, not a sandbox denial or reason to re-fork. On Windows, use native absolute paths for `-C` and `--add-dir`.
 - Suppress live stderr milestones: `--quiet`
 - Disable syncing CLI progress to the MCP panel: `--no-panel-sync`
 - Long prompt from file: `--prompt-file <path>`
@@ -144,8 +144,9 @@ Every delegation prompt should state:
 3. **Context**: Key conventions, constraints, or error logs (avoid pasting entire files Codex can read itself).
 4. **Verification**: Exact test/build/lint commands Codex must run before finishing.
 
-## Post-Run Verification & Review Checklist (Main Agent)
+## Post-Run Recovery and Sign-Off (`[Host]`)
 
 1. Inspect the JSON summary printed by `codex_run.py`: `ok`, `result.status`, `result.changed_files`, `result.verification`, `result.risks`, `tokens_used`, `usage`, and `log_file`.
-2. If `ok` is `false` or `result.status != "done"`, inspect `log_file` before deciding whether to `resume` or take over directly.
-3. **Always review changes yourself**: Run `git diff` (or `read_file` on changed files / worktree diff) and re-run key verification checks before reporting completion to the user.
+2. Distinguish running wait timeouts from worker inactivity; keep waiting if the run is still active. For recoverable code/test failures, inactivity timeouts, or `partial` results, inspect the evidence and resume the owning worker's persisted `session_id`; never re-fork. Allow at most two retries for the same root cause, including host verification feedback. At the cap or without a persisted ID, make only a trivial one-file fix of ≤20 changed lines or report the exact blocker and any partial diff.
+3. Route genuine sandbox boundaries to `[Host]` without a Codex retry. Check the handoff against the scope and run required host-only verification. If host tests or builds reveal a non-trivial code bug, send the exact command, error output, and failing lines to the owning session within the same cap, then re-verify on the host. Fix directly only for host environment/command adjustments or truly trivial edits within the gate.
+4. Distinguish worker changes, Main Model edits, and observed verification in the final summary; include `run_id` when useful.

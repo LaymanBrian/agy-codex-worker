@@ -11,9 +11,9 @@
   - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏 Runs 监控和独立 Usage 页面。Usage 按周期、项目、模型和日期汇总 Token 与缓存命中率（CLI 对应 `codex_run.py stats`）。在 Runs 页面可检查 GitHub 更新并点击「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
 - **混合编排 Skill（`codex-orchestrator`，Codex-First 均衡委派）& 插件内置默认规则（`rules/AGENTS.md`）**：
   - 插件启用时自动通过 `rules/AGENTS.md` 在新对话生效，**无需每次手动输入 `/codex-orchestrator`**（临时跳过可在对话中直接说明，长期停用在 Plugins Manager 关闭插件即可）。
-  - **主模型（轻规划 / 评审 / 微调）**：负责轻量定位（1–3 次查询）、架构拆解、直接调用 `wait_codex_task`、Diff Review，以及真正的小规模精准微调（≤1–2 文件、≤~30 行），避免揽下主体编码。
-  - **agy-codex-worker（`/codex-worker-mcp`）**：默认承接**主体工程实现**（新功能、重构、≥3 文件或 >~30 行改动、单测编写、离线构建测试、并行任务及深度只读排查）。
-  - **默认执行器（派发与宿主机操作）**：负责派发 `start_codex_task`、`git diff` 核验、少量收尾胶水改动，以及必须依赖宿主机环境的联网安装、提权、Docker/VM/硬件与 `git commit`/`push`。
+  - **主模型 / `[Host]`**：负责对齐需求、高层决策、派发与首次等待、验收，以及已获授权的宿主机操作（如联网安装、`sudo`、Docker/VM/硬件、在线服务、`git commit`/`push` 和宿主机端到端验证）。直接改代码仅限低风险、单文件且 ≤20 行的微调。
+  - **Codex / `[Codex]`**：默认承接代码库调查、实现、调试、离线测试与代码审查。非琐碎或影响正确性的工程任务，以及总改动涉及 ≥2 个文件或 >20 行的任务，都交给 Codex。不得拆成多次小改来绕过委派；直接改动一旦超出门槛，立即停止并交接。
+  - **计划模式**只用 `[Codex]`（通过 `start_codex_task` + `wait_codex_task` 委派工程任务）和 `[Host]`（主模型步骤），执行时保持原有分工。
 - **环境路径自适应安装**：`install.py` 会自动绑定当前 Python 3.10+ 解释器，并探测非系统路径的 `codex`（如 nvm），写入插件 `mcp_config.json` 的 `env` 中。内置 TOML 解析器支持无额外依赖的 Python 3.10 环境。
 
 ## 快速安装
@@ -64,15 +64,16 @@ Windows 上可用 `py -3 install.py` 安装。若 Antigravity 中能读但不能
   ```
   主模型会自动完成调研拆解，并根据任务边界自主选择缓存最优的执行拓扑：
   - **独立 / 弱耦合的并行任务（如常规前后端分离开发）**：直接并发冷启动各自独立的 agy-codex-worker（不传 `session_id` 也不传 `fork_from_session_id`），各自只加载自己需要的文件并保持内部高缓存命中；服务端也会主动拦截对同一活跃 `session_id` 的并发 `resume`。
-  - **共享厚重公共底座的多路并行任务（如大型单仓共享 Schema/协议/核心类型）**：先执行 1 轮只读预热（`mode: "write"`, `persist: true`，仅加载公共底座，不读各端实现）获取 `base_session_id`，再批量并发 `start_codex_task(..., fork_from_session_id=base_session_id)` 扇出执行，最后统一 `wait_codex_task` 收割结果并做 Diff Review。
-  - **同一模块的连续迭代/修补**：串行复用该模块自己返回的 `session_id`（`resume`）延续上下文。
-  - **宿主机边界路由**：需要联网安装依赖、提权、操作 Docker/VM 或跨工作区路径的步骤，自动交由 Antigravity 默认执行器在宿主机执行。
+  - **共享复杂公共底座的并行任务（如共享 Schema、协议或核心类型）**：先执行一轮只读预热（`mode: "read-only"`、`persist: true`），只加载公共底座；再用返回的 `session_id` 作为 `fork_from_session_id`，并发启动各路初次写入实现。
+  - **同一任务的迭代与恢复**：同时检查运行 `status` 和交接 `result.status`。等待超时但任务仍在运行时继续等待，不计重试。遇到可恢复的代码或测试失败、工作器无活动超时、或 `partial` 结果，续跑原工作器已持久化的 `session_id`，不再分叉。同一根因最多重试两次，含宿主机验证反馈。达到上限或无可续跑的会话时，只能直接做符合门槛的微调，否则说明具体阻塞和已有的部分差异。
+  - **跨目录写入与宿主机边界**：写任务可用 `add_dir` 指定经授权、已存在的绝对目录；续跑时需安装的 Codex CLI 支持 `--add-dir`，不支持属于 CLI 能力限制。确实需要网络、提权、Docker/VM/硬件、在线服务或访问沙箱未授权系统路径的步骤直接交由 `[Host]`，不在 Codex 中重试；宿主机操作仍须获得授权。
+  - **宿主机验证**：测试或构建发现非琐碎代码缺陷时，把原命令、报错输出和失败行发回原会话，在同一重试上限内修复后于宿主机复验。主模型只直接调整宿主机环境或命令，或做符合门槛的微调。交付时分别说明 Codex 工作、主模型改动和实测结果，必要时附 `run_id`。
 
 - **直接委派给 Codex（`/codex-worker-mcp`）**：
   适合单模块编码、重构或手动控制调度节奏：
   - 每次 `start_codex_task` 会立即返回 `run_id` 并挂载内联实时时间线卡片，随后调用 `wait_codex_task(run_id=...)` 获取结构化结果；
-  - **同一模块多轮迭代**：传入上一次返回的 `session_id` 原地续跑；
-  - **多路并发扇出**：先跑预热轮拿到 `base_session_id`，再为并行任务分别传入 `fork_from_session_id=base_session_id`。
+  - **同一任务多轮迭代**：传入原工作器的持久化 `session_id` 原地续跑；
+  - **多路并发初次实现**：共享上下文较多时，先用持久化的只读预热拿到 `base_session_id`，再为并行任务分别传入 `fork_from_session_id=base_session_id`。
 
 - **实时进度与监控面板**：
   让助手打开 agy-codex-worker 面板（触发 `open_codex_panel`），即可在侧边栏通过多 Tab 实时查看所有运行中/历史任务（含外部 CLI 启动的任务，带 `CLI` 徽章）的命令输出、文件变更与 Token / 缓存命中统计：
@@ -92,13 +93,15 @@ SCRIPT=~/.gemini/config/skills/codex-worker/scripts/codex_run.py
 python3 "$SCRIPT" exec -C /path/to/repo \
   --prompt "Implement module X and run unit tests."
 
-# 2) 持久化会话 + 续跑（保留 Prompt 缓存）
+# 2) 默认写入模式：首次实现 → 同一会话续跑
 python3 "$SCRIPT" exec -C /path/to/repo --persist \
-  --prompt "Inspect core architecture and shared types only. Do not edit files."
+  --prompt "Implement module X and run unit tests."
 python3 "$SCRIPT" resume -C /path/to/repo "<SESSION_ID>" \
-  --prompt "Implement module X based on our previous analysis."
+  --prompt "Fix the reported test failure in module X."
 
-# 3) 基于预热会话并行分叉（fork）
+# 3) 只读预热 → 并行分叉写入实现（用预热返回的 ID 替换 <BASE_SESSION_ID>）
+python3 "$SCRIPT" exec -C /path/to/repo --mode read-only --persist \
+  --prompt "Inspect shared contracts and types only."
 python3 "$SCRIPT" fork -C /path/to/repo "<BASE_SESSION_ID>" \
   --prompt "Implement module A in src/mod_a/ and run tests." &
 python3 "$SCRIPT" fork -C /path/to/repo "<BASE_SESSION_ID>" \
@@ -123,7 +126,7 @@ python3 "$SCRIPT" update
 ### 3. 缓存复用与并行隔离最佳实践
 
 - **绝不对不同任务共用同一 `session_id` 做 `resume`**：例如前端与后端是两条独立任务线，共享同一 `session_id` 会导致并发写冲突（服务端会直接拒绝）或串行上下文污染与过早压缩。
-- **按共享前缀比例选冷启动或 `fork`**：常规前后端分离直接各自冷启动独立会话最省 Token；仅当多个并行任务都必须阅读大量相同协议/Schema/公共规范时，才先跑 1 轮只读预热（`mode: "write"`、仅读公共文件），再用 `fork_from_session_id` 分叉。
+- **按共享上下文选冷启动或 `fork`**：独立任务直接启动各自的会话；需要大量共享上下文时，先以 `mode: "read-only"`、`persist: true` 只读预热，再用 `fork_from_session_id` 启动初次实现。独立的实现后审计也使用新会话；同一任务的后续修补续跑原会话。
 - **按文件边界选择是否启用 `worktree`**：多个并行模块修改**严格互不重叠的目录**且不会争抢同一构建产物时，共享同一 `cwd` 可获得最高前缀缓存命中率；若可能修改相同文件、公共配置/锁文件或共享构建目录，请各自指定不同的 `worktree` 名称（续跑 worktree 任务时直接将该 worktree 路径作为 `cwd` 传入，不要再次传 `worktree`）。
 - **分叉分支的后续修补用自身 `session_id`**：每个 `fork` 任务都会生成独立的新 `session_id`；若某分支在验收时报错需要继续修改，直接传该分支返回的 `session_id` 续跑，不要再次传 `fork_from_session_id`。
 - **长任务分段等待**：首次由主模型在主对话中直接调用 `wait_codex_task({ run_id })`，省略 `timeout`（默认等 150 秒，终态提前返回）。保持内联卡片展开，不搭配 `update_focus`。
