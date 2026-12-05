@@ -39,9 +39,13 @@ _TOML_QUOTED_TEXT = re.compile(
 
 
 @lru_cache(maxsize=1)
-def _worker_toml_parser() -> Callable[[bytes], dict[str, Any]]:
+def _worker_helpers() -> dict[str, Any]:
     script = Path(__file__).resolve().parent / "plugin" / "codex-in-anti" / "server" / "codex_run.py"
-    return runpy.run_path(str(script))["parse_toml"]
+    return runpy.run_path(str(script))
+
+
+def _worker_toml_parser() -> Callable[[bytes], dict[str, Any]]:
+    return _worker_helpers()["parse_toml"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -74,6 +78,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override target Antigravity plugins directory (default: ~/.gemini/config/plugins).",
     )
+    parser.add_argument("--data-dir", help="Override the MCP runtime data directory checked before reload.")
     parser.add_argument(
         "--codex-home",
         default=None,
@@ -88,6 +93,11 @@ def parse_args() -> argparse.Namespace:
         "--skip-reload",
         action="store_true",
         help="Skip notifying a running Antigravity Language Server to refresh the MCP server.",
+    )
+    parser.add_argument(
+        "--force-reload",
+        action="store_true",
+        help="Refresh the MCP server even if a worker is active. Does not override --skip-reload.",
     )
     return parser.parse_args()
 
@@ -162,6 +172,48 @@ def _load_existing_mcp_env(mcp_config_path: Path) -> dict[str, str]:
     except Exception:
         pass
     return {}
+
+
+def _configured_data_dir(plugin_dir: Path) -> str | None:
+    """Read the installed server's data-dir argument, preferring a custom value over the template."""
+    default_arg = None
+    for name in ("mcp_config.json", "mcp.json", "plugin.json"):
+        try:
+            config = json.loads((plugin_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        servers = config.get("mcpServers") if isinstance(config, dict) else None
+        if not isinstance(servers, dict):
+            continue
+        for server_name in ("codex_worker", "codex-in-anti_codex_worker"):
+            server = servers.get(server_name)
+            args = server.get("args") if isinstance(server, dict) else None
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                continue
+            for index in range(len(args) - 1, -1, -1):
+                arg = args[index]
+                if arg.startswith("--data-dir="):
+                    value = arg.partition("=")[2]
+                elif arg == "--data-dir" and index + 1 < len(args):
+                    value = args[index + 1]
+                else:
+                    continue
+                if value and not value.startswith("--"):
+                    if value != "${PLUGIN_DATA}":
+                        return value
+                    default_arg = value
+                    break
+    return default_arg
+
+
+def _runtime_data_dir(plugin_dir: Path, configured: str | None, override: str | None) -> Path:
+    default = _worker_helpers()["get_shared_runs_dir"]().parent
+    plugin_data = Path(os.environ.get("PLUGIN_DATA") or default).expanduser()
+    value = override or configured
+    if value is None:
+        return default.resolve()
+    expanded = value.replace("${PLUGIN_DATA}", str(plugin_data)).replace("${PLUGIN_ROOT}", str(plugin_dir.resolve()))
+    return Path(expanded).expanduser().resolve()
 
 
 def build_mcp_config(
@@ -355,6 +407,7 @@ def install_plugin(
 ) -> Path:
     src_plugin = repo_root / "plugin" / "codex-in-anti"
     target_plugin = plugins_dir / "codex-in-anti"
+    configured_data_dir = _configured_data_dir(target_plugin)
 
     target_assets = target_plugin / "assets"
     target_skills_root = target_plugin / "skills"
@@ -367,6 +420,9 @@ def install_plugin(
     shutil.copy2(src_plugin / "plugin.json", target_plugin / "plugin.json")
 
     template_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
+    if configured_data_dir and configured_data_dir != "${PLUGIN_DATA}":
+        server_args = template_cfg["mcpServers"]["codex_worker"]["args"]
+        server_args[server_args.index("--data-dir") + 1] = configured_data_dir
     existing_env = _load_existing_mcp_env(target_plugin / "mcp_config.json")
     codex_bin = detect_codex_bin(fallback_bin=existing_env.get("CODEX_BIN"))
     node_exe = None
@@ -553,8 +609,10 @@ def main() -> int:
         step += 1
 
     if do_plugin:
+        plugin_dir = plugins_dir / "codex-in-anti"
+        configured_data_dir = _configured_data_dir(plugin_dir)
         print(
-            f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugins_dir / 'codex-in-anti'}"
+            f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugin_dir}"
         )
         plugin_codex_run = install_plugin(
             repo_root,
@@ -562,8 +620,25 @@ def main() -> int:
             skills_dir=skills_dir if do_skill else None,
             codex_home=codex_home if configured_home else None,
         )
-        if not args.skip_reload:
-            refresh_antigravity_mcp()
+        if not args.skip_reload and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip():
+            if args.force_reload:
+                refresh_antigravity_mcp()
+            else:
+                try:
+                    data_dir = _runtime_data_dir(
+                        plugin_dir, configured_data_dir or _configured_data_dir(plugin_dir), args.data_dir,
+                    )
+                    active = _worker_helpers()["find_active_runs"](data_dir)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f"  -> Warning: MCP refresh deferred: cannot check active runs ({exc}).")
+                else:
+                    if active:
+                        print(
+                            f"  -> Warning: MCP refresh deferred; active or unresolved runs: {', '.join(active)}. "
+                            "Refresh after the runs finish or their state is resolved; use --force-reload to override."
+                        )
+                    else:
+                        refresh_antigravity_mcp()
         if doctor_script is None:
             doctor_script = plugin_codex_run
         step += 1

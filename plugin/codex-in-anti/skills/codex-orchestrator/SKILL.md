@@ -43,7 +43,7 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
 
 | Role | Responsible For | Avoid / Guardrail |
 | :--- | :--- | :--- |
-| **Main Model** | User alignment, high-level orchestration, direct `wait_codex_task` calls, handoff sign-off, trivial low-risk one-file edits (≤20 changed lines), and standalone throwaway scripts (≤80 lines) | Duplicate source reads or searches, direct takeover of delegated work |
+| **Main Model** | User alignment, high-level orchestration, first waits, follow-up routing, handoff sign-off, trivial low-risk one-file edits (≤20 changed lines), and standalone throwaway scripts (≤80 lines) | Duplicate source reads or searches, direct takeover of delegated work |
 | **Codex Worker** | Codebase exploration, editing, test authoring and execution, offline builds, and code review | Network downloads, `sudo`, Docker/VM/hardware access, writing outside workspace |
 | **Default Executor (Dispatch & Host Ops)** | Calling `start_codex_task` and running **host-only** commands (network, installs, services, `git commit`/`push`, E2E/hardware) | Re-implementing `[Codex]` steps directly or bypassing Codex for non-trivial bug fixes |
 
@@ -80,10 +80,11 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
      - Omit `model` because server config controls it. Choose `effort` explicitly and pass only `"medium"` or `"high"`. Omit it only to intentionally use the configured default.
        - Use `"medium"` for everyday development, routine scripts, single-module edits, documentation, and summaries.
        - Use `"high"` for complex debugging, correctness-critical changes, costly rework, or demanding end-to-end verification.
-   - **Waiting strategy**:
-     - Start all independent workers in a parallel batch first. For each new run, the Main Model calls `wait_codex_task({ run_id })` directly in the main chat. Omit `timeout` on the initial call to use `default_timeout_sec` (normally 150s).
-     - On `wait_timed_out: true` with `status: "running"`, estimate remaining time from `elapsed_sec`, `latest_seq`, `idle_sec`, `last_event_summary`, and `changed_files`. Wait on the same run for `max(default_timeout_sec, estimated_remaining)` in sequential `wait_codex_task` calls of at most `max_timeout_sec` (150s at most). Reassess after each budget and stop early on terminal status. Silence during reasoning alone does not indicate a stall.
-     - Keep the inline `start_codex_task` card expanded for live progress and read the full MCP responses in the main chat. Do not pair `update_focus` with either call.
+   - **Waiting strategy** (command examples and settings are in `codex-worker-mcp`):
+     - Start independent workers first. In the main chat, first call `wait_codex_task({ run_id })` (omit `timeout`; 150s by default) or use `{ run_ids: [...], wait_mode: "any" }` for a batch. Keep the inline card expanded with no `update_focus`. Consume completed batch handoffs and wait again only on `running_run_ids`.
+     - On a running timeout, use progress telemetry to estimate remaining time. Continue with direct 150s waits while remaining ≤ 300s and elapsed < 300s. Otherwise run the quoted installed `codex_run.py wait --run-id <id> --timeout <budget>` in the background via `run_command`; use `py -3` on Windows and `--data-dir` for a custom data directory.
+     - When shell tools are unavailable (e.g. Plan Mode), reuse one read-only `flash_lite` `codex-waiter`, cap a single assignment at 600–900s, and rotate it after about 10–15 waits.
+     - On terminal notification, call the single-run MCP wait once for the verbatim handoff and any diff. On wait budget expiry, reassess rather than treating it as worker failure.
 3. **Prompt cache & session reuse**:
    - **Distinct tasks (e.g., frontend vs backend)**: keep separate sessions. Omit both session parameters unless forking with substantial shared context. Never pass one task's `session_id` to a different task.
    - **Sequential iteration on the SAME module**: pass that worker's own previous `session_id` when continuing work on the same files/iteration (or recovering from a failure/timeout) while keeping `mode` and `cwd` consistent; if it ran in a `worktree`, pass that worktree path as `cwd` and omit `worktree`.
@@ -100,7 +101,7 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
      2. **Recoverable code/test failure, worker inactivity timeout, or `partial` completion**: resume **that worker's own returned `session_id`** (never re-fork) with concrete failure context, capped at **at most 2 retries** per worker.
      3. **Sandbox boundary block** (network, privileges, Docker/VM, out-of-workspace path): do not retry in Codex — re-route that host-only step to `[Default Executor]`.
      4. **Retries exhausted**: either apply a tiny surgical fix directly if only a few lines remain, or surface the exact blocker and partial diff to the user rather than looping indefinitely.
-6. **CLI fallback**: Only fall back to `python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py` if the MCP server is unavailable or if raw non-JSON text output (`--raw`, not supported by `start_codex_task`) is strictly required.
+6. **CLI task execution fallback**: Start a task via `codex_run.py` only if MCP is unavailable or raw output (`--raw`) is required. The background `wait` command only observes an existing run.
    - If Codex remains unavailable or blocked after reasonable recovery, report the blocker and keep direct work within the exceptions above.
 
 ### Phase 3: Host Execution & Verification (Default Executor)

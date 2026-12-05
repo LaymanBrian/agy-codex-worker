@@ -76,16 +76,21 @@ class WindowsWorkerTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"second")
 
     def test_windows_owner_liveness_uses_wait_handle(self):
-        open_process = Mock(return_value=100)
+        open_process = Mock(side_effect=[100, 100, None, None])
         wait = Mock(side_effect=[258, 0])
         close = Mock()
-        windll = SimpleNamespace(kernel32=SimpleNamespace(
-            OpenProcess=open_process, WaitForSingleObject=wait, CloseHandle=close,
-        ))
+        kernel32 = SimpleNamespace(OpenProcess=open_process, WaitForSingleObject=wait, CloseHandle=close)
         kill = Mock(side_effect=AssertionError("Windows liveness sent a signal"))
-        with patch.object(mcp_server, "os", windows_os(kill=kill)), patch.object(ctypes, "windll", windll, create=True):
-            self.assertTrue(mcp_server._is_pid_alive(456))
-            self.assertFalse(mcp_server._is_pid_alive(456))
+        with (
+            patch.object(worker, "os", windows_os(kill=kill)),
+            patch.object(ctypes, "WinDLL", return_value=kernel32, create=True) as load,
+            patch.object(ctypes, "get_last_error", side_effect=[5, 87], create=True),
+        ):
+            self.assertTrue(worker.is_pid_alive(456))
+            self.assertFalse(worker.is_pid_alive(456))
+            self.assertTrue(worker.is_pid_alive(456))  # ERROR_ACCESS_DENIED
+            self.assertFalse(worker.is_pid_alive(456))  # ERROR_INVALID_PARAMETER
+            load.assert_called_with("kernel32", use_last_error=True)
         open_process.assert_called_with(0x00100000, False, 456)
         wait.assert_called_with(100, 0)
         self.assertEqual(close.call_count, 2)

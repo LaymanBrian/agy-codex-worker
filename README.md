@@ -7,8 +7,8 @@ Antigravity MCP App 插件、独立 CLI Skill 与混合编排工作流（基于�
 - **白名单配置隔离（`isolated` 模式）**：Python 3.10+ 默认使用 `--ignore-user-config`，只转发白名单内的模型、provider、`model_instructions_file` 和工作器设置。提示词文件的相对路径以 `$CODEX_HOME` 为基准，`worker.config.toml` 可覆盖主配置。仅转发已启用的 GPT with Taste 插件及它已审核的 Hooks，支持本地和 Git marketplace。可在工作器配置中按插件 ID 设 `enabled = false` 来停用这些 Hooks。
 - **MCP App 实时过程面板（`codex_worker`）**：
   - `start_codex_task` 动态读取 `~/.codex/config.toml`（以及可选的 `worker.config.toml` 覆盖）中的 `model` 与 `model_reasoning_effort`（忽略调用方传入的降档或旧模型参数），默认开启 `persist = true`（方便跨轮 `session_id` 续跑与 `fork_from_session_id` / `codex_run.py fork` 并行分叉复用 Prompt 缓存），`timeout = 1200s`（按最后一条指令/事件开始执行的无活动超时重置计时）。
-  - 主模型在主对话中直接等待，保持内联任务卡片展开，可查看实时进度和完整工具响应。
-  - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏多 Tab 监控、按周期/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`），以及 GitHub 更新检查与面板一键「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
+  - 每个任务都由主模型在主对话中首次等待，保持内联任务卡片展开；首次超时后按预计剩余时间选择直接等待或委派等待。
+  - 提供 `wait_codex_task`、`open_codex_panel`、`get_codex_usage` 与 `check_codex_update`，支持对话内联卡片、侧边栏多 Tab 监控、按周期/项目/模型/日汇总的 Token 与缓存命中率统计（面板内置可折叠「用量」抽屉，CLI 对应 `codex_run.py stats`），以及 GitHub 更新检查与面板一键「立即更新」（CLI 对应 `codex_run.py check-update` / `update`）。
 - **混合编排 Skill（`codex-orchestrator`，Codex-First 均衡委派）& 插件内置默认规则（`rules/AGENTS.md`）**：
   - 插件启用时自动通过 `rules/AGENTS.md` 在新对话生效，**无需每次手动输入 `/codex-orchestrator`**（临时跳过可在对话中直接说明，长期停用在 Plugins Manager 关闭插件即可）。
   - **主模型（轻规划 / 评审 / 微调）**：负责轻量定位（1–3 次查询）、架构拆解、直接调用 `wait_codex_task`、Diff Review，以及真正的小规模精准微调（≤1–2 文件、≤~30 行），避免揽下主体编码。
@@ -29,7 +29,9 @@ python3 install.py
 - `--plugin-only` / `--skill-only`：仅安装 MCP 插件或仅安装独立 CLI Skill
 - `--skills-dir` / `--plugins-dir` / `--codex-home`：自定义目标安装目录
 - `--skip-doctor`：跳过末尾 `codex_run.py doctor` 自检
-- `--skip-reload`：跳过安装后自动通知 Antigravity 热重载 MCP Server
+- `--skip-reload`：跳过安装后的 MCP 热重载。有活跃任务或无法确认任务状态时，安装器和面板更新会照常复制文件，并推迟重载；任务结束或状态明确后再手动刷新。
+- `--force-reload`：即使有活跃任务也触发安装后的重载，可能中断任务。与覆盖配置的 `--force` 无关；同时传入 `--skip-reload` 时仍跳过重载。
+- `--data-dir`：覆盖安装器用于重载安全检查的运行数据目录。默认读取已安装 MCP 服务的 `--data-dir`，否则使用 `CODEX_WORKER_DATA_DIR` 或默认插件数据目录。
 
 ## 环境自检
 
@@ -69,7 +71,7 @@ Windows 上可用 `py -3 install.py` 安装。若 Antigravity 中能读但不能
 - **实时进度与监控面板**：
   让助手打开 Codex Worker 面板（触发 `open_codex_panel`），即可在侧边栏通过多 Tab 实时查看所有运行中/历史任务（含外部 CLI 启动的任务，带 `CLI` 徽章）的命令输出、文件变更与 Token / 缓存命中统计：
   - **项目与 Antigravity 对话绑定**：每个任务都会自动记录所属项目（`project_name` / `project_path`）与调用它的 Antigravity 对话标题及 ID（通过显式 `conversation_id`、CLI 环境变量 `ANTIGRAVITY_CONVERSATION_ID` 以及 `ConversationService` 自动解析）；Tab 标签与任务头部直接展示项目和对话徽章，并支持在顶部下拉框或点击徽章一键按「项目 / 对话」筛选任务；
-  - 点击顶部 **「用量」** 可查看全部/今日/7天/30天及按模型汇总的 Token 消耗。抽屉内的历史用量热力图覆盖 13 个自然周，点击日期可查看当天的运行次数、Token 用量和缓存命中率（也可直接询问助手调用 `get_codex_usage`）；
+  - 点击 **「用量」**，切换「全部 / 今日 / 7天 / 30天」。在下拉框或「按项目汇总」表中选择项目，总计、13 周历史热力图和模型明细会一同切换。也可让助手调用 `get_codex_usage`，例如传入 `{"period":"7d","project":"/path/to/repo"}`。同名项目以完整路径区分；升级前已清理且没有项目记录的历史任务归入「未知项目」；
   - 点击顶部 **「更新 / 有更新」** 可对比 GitHub 最新提交并点击 **「立即更新」** 一键更新重装与热重载：若本地存在可写且干净的 Git 源码仓库则执行 `git pull --ff-only`，若用户通过压缩包/复制目录安装或已删除源码目录，则自动从 GitHub 下载最新归档包覆盖安装（也可在对话中调用 `check_codex_update`）；
   - 支持随时点击 **「停止」** 中止运行中的任务及子进程组。
 
@@ -103,9 +105,9 @@ python3 "$SCRIPT" exec -C /path/to/repo --worktree feat-a \
 python3 "$SCRIPT" fork -C /path/to/repo --worktree feat-b "<BASE_SESSION_ID>" \
   --prompt "Implement feature B."
 
-# 5) 查看历史/今日/按模型的 Token 使用量与缓存命中率
+# 5) 查看全部项目，或筛选指定项目最近 7 天的用量
 python3 "$SCRIPT" stats --period all --table
-python3 "$SCRIPT" stats --period today --table
+python3 "$SCRIPT" stats --period 7d --project "/path/to/repo" --table
 
 # 6) 检查 GitHub 更新并一键拉取重装
 python3 "$SCRIPT" check-update --force --table
@@ -118,8 +120,14 @@ python3 "$SCRIPT" update
 - **按共享前缀比例选冷启动或 `fork`**：常规前后端分离直接各自冷启动独立会话最省 Token；仅当多个并行任务都必须阅读大量相同协议/Schema/公共规范时，才先跑 1 轮只读预热（`mode: "write"`、仅读公共文件），再用 `fork_from_session_id` 分叉。
 - **按文件边界选择是否启用 `worktree`**：多个并行模块修改**严格互不重叠的目录**且不会争抢同一构建产物时，共享同一 `cwd` 可获得最高前缀缓存命中率；若可能修改相同文件、公共配置/锁文件或共享构建目录，请各自指定不同的 `worktree` 名称（续跑 worktree 任务时直接将该 worktree 路径作为 `cwd` 传入，不要再次传 `worktree`）。
 - **分叉分支的后续修补用自身 `session_id`**：每个 `fork` 任务都会生成独立的新 `session_id`；若某分支在验收时报错需要继续修改，直接传该分支返回的 `session_id` 续跑，不要再次传 `fork_from_session_id`。
-- **长任务分段等待**：主模型在主对话中直接调用 `wait_codex_task({ run_id })`。每个新任务首次等待时省略 `timeout`，使用 `default_timeout_sec`（通常为 150 秒）。收到 `wait_timed_out: true` 且 `status: "running"` 时，根据 `elapsed_sec`、`latest_seq`、`idle_sec`、`last_event_summary` 和 `changed_files` 估算剩余时长。用同一个 `run_id` 依次分段等待 `max(default_timeout_sec, estimated_remaining)`，每段最多 `max_timeout_sec` 秒。预算用完后重新估算，任务进入终态时立即结束等待。
-- **等待配置**：`CODEX_WAIT_MAX_TIMEOUT` 默认 `150` 秒，有效范围为 `1–150` 秒，为 Antigravity 约 `180` 秒的 MCP 超时留出余量。`CODEX_WAIT_DEFAULT_TIMEOUT` 默认 `150` 秒，有效范围为 `1–max_timeout_sec` 秒。两项配置的整数值会限制在各自范围内，无效值按默认值处理。
+- **长任务分段等待**：首次由主模型在主对话中直接调用 `wait_codex_task({ run_id })`，省略 `timeout`（默认等 150 秒，终态提前返回）。保持内联卡片展开，不搭配 `update_focus`。
+  - **仍在运行**：用 `elapsed_sec`、`idle_sec`、`delta_events`、`command_elapsed_sec`、`active_command_hint` 和文件变化估算剩余时间。预计剩余 ≤ 300 秒且已运行 < 300 秒时，继续直接等待，每次默认 150 秒。
+  - **预计剩余 > 300 秒或已运行 ≥ 300 秒**：通过 `run_command` 后台运行 CLI（支持时设置 `WaitMsBeforeAsync=500`，并让 `NotificationTimeoutSeconds` 大于 CLI 预算）。后台轮询期间不需要模型轮次。例如 Linux/macOS 用 `python3 "$HOME/.gemini/config/plugins/codex-in-anti/server/codex_run.py" wait --run-id 20261205-103000-a1b2c3 --timeout 900`；将示例 ID 换成本次运行的 ID；Windows PowerShell 用 `py -3` 替换 `python3`。自定义安装时引用实际脚本路径；独立技能安装的脚本在 `codex-worker/scripts/` 下。MCP 使用不同的数据目录时传入 `--data-dir "<数据目录>"`。
+  - **无法使用 shell（例如 Plan Mode）**：复用 `flash_lite` 的只读 `codex-waiter`，单次分配等待预算上限为 600–900 秒，累计约 10–15 次等待后重建。
+  - **终态通知**：CLI 返回 `0` 表示已到终态（包括失败或取消）。CLI 或 waiter 通知终态后，主模型直接调用一次 `wait_codex_task({ run_id })` 读取原始交接和可用的差异摘要。CLI 返回 `124` 则重新估算等待预算；返回 `2` 则检查参数、运行 ID 和数据目录。
+- **并行等待**：一次传入至多 20 个 ID：`wait_codex_task({ run_ids: [...], wait_mode: "any" })`。处理已完成的交接，下次只等待 `running_run_ids`；需等所有任务进入终态时用 `"all"`。批量响应不含差异摘要，需要时调用单任务等待。
+- **等待配置**：单次预算限制在 `default_timeout_sec` 与 `max_timeout_sec` 之间，两者默认都是 150 秒，以避开 Antigravity 实测的 180 秒调用硬超时。默认传 55 秒或 300 秒都按 150 秒等待。其他宿主可用 `CODEX_WAIT_MAX_TIMEOUT` 提高上限（范围 `150–900` 秒）；例如设为 900 后，传 300 秒就按 300 秒等待。`CODEX_WAIT_DEFAULT_TIMEOUT` 可提高下限（范围 `150–max_timeout_sec` 秒）；环境变量不能把预算降到 150 秒以下。响应中的 `requested_timeout_sec` 与 `effective_timeout_sec` 分别列出请求值（省略或传 `null` 时为 `null`）和实际预算。
+- **MCP 等待进度**：客户端提供 `params._meta.progressToken` 时，服务器每隔 15 秒发送 MCP 进度通知。使用 Antigravity 时仍应保留 150 秒上限；进度通知不能作为绕过 180 秒调用期限的依据。
 - **用量快照**：`CODEX_USAGE_SNAPSHOT_INTERVAL_SEC` 默认 `1800` 秒，设为 `0` 关闭定时快照。CLI 的 `stats --snapshot` 增量刷新，`stats --rebuild-snapshot` 从源文件重建，`stats --repair` 修复后自动重建。MCP 和 CLI 使用相同的数据目录时共享快照。
 
 ## 目录结构

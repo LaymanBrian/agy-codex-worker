@@ -15,7 +15,7 @@ Use this skill when Antigravity acts as the **orchestrator, code reviewer, and f
 
 1. **Prefer MCP App tools whenever available**:
    - If the `codex-in-anti_codex_worker` MCP tools (`start_codex_task` + `wait_codex_task`) are present in your tool list, **always use them first** instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
-   - Fall back to `codex_run.py` via shell only when the MCP server is unavailable, in terminal-only workflows, or when running `doctor`.
+   - Start tasks via the CLI only when MCP is unavailable or in terminal-only workflows. Use the CLI for diagnostics or for background `wait` on an existing MCP run; `wait` does not start Codex.
    - CLI runs via `codex_run.py` automatically stream live state to the shared Codex Worker MCP panel directory (pass `--no-panel-sync` to opt out).
 2. **Main agent owns orchestration, Code Review, and final verification**:
    - Antigravity designs the task, reviews diffs, performs Code Review, and verifies tests/checks before reporting completion.
@@ -102,11 +102,13 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 - Long prompt from file: `--prompt-file <path>`
 
 ### 7. Usage Statistics (`stats`)
-View aggregated Codex token usage (`input`, `cached`, `output`, `reasoning`, and cache hit rate) across all recorded MCP and CLI runs:
+View token usage across recorded MCP and CLI runs, or filter by project and model for `all`, `today`, `7d`, or `30d`:
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period all --table
-python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period today --table
+python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py stats --period 7d --project "/path/to/repo" --table
 ```
+Use the full project path key for same-name projects. A unique project name or basename also works. Pruned pre-upgrade runs without project metadata appear under Unknown project (`--project unknown`).
+A real project named `unknown` must be queried by its full path key.
 
 ### 8. Check & Apply Updates (`check-update` / `update`)
 Check GitHub for newer commits (6-hour cache by default, or pass `--force`) and optionally pull + reinstall when the local clone is clean:
@@ -114,6 +116,24 @@ Check GitHub for newer commits (6-hour cache by default, or pass `--force`) and 
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py check-update --force --table
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py update
 ```
+
+The installer defers MCP reload while runs are active or their state is unreadable. Use
+`install.py --skip-reload` to copy files only, or `--force-reload` to reload despite the risk
+of interruption. Skip takes precedence over force. The MCP update tool exposes the same
+controls as `skip_reload` and `force_reload`.
+
+### 9. Wait for an Existing Run (`wait`)
+Replace the example ID with the active run ID. Use `py -3` instead of `python3` on Windows,
+and pass `--data-dir` if your MCP server uses a different run data directory.
+```bash
+python3 "$HOME/.gemini/config/skills/codex-worker/scripts/codex_run.py" wait --run-id 20261205-103000-a1b2c3 --timeout 900
+```
+Exit `0` means the wait condition was met, even if the worker failed or was cancelled;
+`124` means the wait timed out; `2` means invalid input or an unknown run ID.
+Start with the 150s MCP wait when available, then use background CLI waiting for longer
+runs (see `codex-worker-mcp` for the waiting ladder). Fetch the final handoff with the
+single-run MCP wait. For parallel workers, use MCP `run_ids` with `wait_mode: "any"`,
+then wait again only on the returned `running_run_ids`.
 
 ## Prompting Checklist (Before Delegating)
 

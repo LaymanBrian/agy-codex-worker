@@ -14,9 +14,11 @@ Features:
 from __future__ import annotations
 
 import argparse
+import configparser
 import errno
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -35,8 +37,9 @@ from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+from html import escape
 from pathlib import Path, PureWindowsPath
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple
 
 try:
@@ -58,7 +61,9 @@ DEFAULT_SCHEMA = (
 )
 USAGE_LEDGER_FILENAME = "usage_ledger.jsonl"
 USAGE_SNAPSHOT_FILENAME = "usage_snapshot.json"
-USAGE_SNAPSHOT_VERSION = 4
+USAGE_SNAPSHOT_VERSION = 5
+USAGE_PROJECT_ATTRIBUTION_VERSION = 1
+UNKNOWN_PROJECT = "unknown"
 USAGE_ROLLOUT_PARSER_VERSION = 1
 USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 USAGE_ACCOUNTING_VERSION = 2
@@ -999,35 +1004,375 @@ def get_shared_runs_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-in-anti" / "runs"
 
 
+def is_pid_alive(pid: int | None) -> bool:
+    """Probe a local PID without signalling or terminating it."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        if pid > 0xFFFFFFFF:
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        wait = kernel32.WaitForSingleObject
+        wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        wait.restype = wintypes.DWORD
+        close = kernel32.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        synchronize, access_denied, wait_timeout = 0x00100000, 5, 258
+        handle = open_process(synchronize, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == access_denied
+        try:
+            return wait(handle, 0) == wait_timeout
+        finally:
+            close(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def run_owner_alive(run: dict[str, Any]) -> bool:
+    if run.get("source") == "cli":
+        return is_pid_alive(run.get("wrapper_pid", run.get("pid")))
+    # Older MCP records stored the server PID in the worker PID field.
+    return is_pid_alive(run.get("server_pid") if run.get("server_pid") is not None else run.get("pid"))
+
+
+def validate_run_id(run_id: object) -> str:
+    if (
+        not isinstance(run_id, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}", run_id)
+        or ".." in run_id
+        or run_id.endswith(".")
+        or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])", run_id.split(".", 1)[0])
+    ):
+        raise ValueError("Invalid run_id: expected a safe run directory name.")
+    return run_id
+
+
+def validate_run_ids(values: list[Any]) -> list[str]:
+    if not values:
+        raise ValueError("At least one run ID is required.")
+    run_ids = [validate_run_id(value) for value in values]
+    if len({run_id.casefold() for run_id in run_ids}) != len(run_ids):
+        raise ValueError("Duplicate run IDs are not allowed.")
+    return run_ids
+
+
+class UnsafeRunPath(ValueError):
+    pass
+
+
+class RunSnapshotPending(OSError):
+    """An empty directory or a terminal summary waiting for full state to publish."""
+
+    def __init__(self, run_id: str, terminal_summary: dict[str, Any] | None = None) -> None:
+        super().__init__(f"Run state is pending: {run_id}")
+        self.terminal_summary = terminal_summary
+
+
+def run_snapshot_paths(data_dir: Path, run_id: str) -> tuple[Path, dict[str, Path]] | None:
+    """Check the run directory and all snapshot entries without following links."""
+    run_id = validate_run_id(run_id)
+    root = (data_dir / "runs").resolve()
+    directory = root / run_id
+
+    def checked(path: Path, *, is_directory: bool = False) -> bool:
+        try:
+            stat = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if S_ISLNK(stat.st_mode) or path.resolve() != path or not path.is_relative_to(root):
+            raise UnsafeRunPath(f"Unsafe run path: {run_id}/{path.name}")
+        correct_type = S_ISDIR if is_directory else S_ISREG
+        if not correct_type(stat.st_mode):
+            raise UnsafeRunPath(f"Unexpected run path type: {run_id}/{path.name}")
+        return True
+
+    if not checked(directory, is_directory=True):
+        return None
+    files = {name: directory / name for name in ("summary.json", "state.json", ".cancelled")
+             if checked(directory / name)}
+    return directory, files
+
+
+def read_run_snapshot(
+    data_dir: Path, run_id: str, *, with_events: bool = False, observe_cancel: bool = True,
+) -> dict[str, Any] | None:
+    """Read checked files; retry an unpublished run or terminal summary briefly."""
+    checked = run_snapshot_paths(data_dir, run_id)
+    if checked is None:
+        return None
+    directory, files = checked
+    if "summary.json" not in files and "state.json" not in files:
+        raise RunSnapshotPending(run_id)
+
+    # Anchor POSIX reads to the checked directory so replacing it or a file
+    # with a symlink between the checks and open cannot redirect the read.
+    directory_fd = None
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        try:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafeRunPath(f"Unsafe run directory: {run_id}") from exc
+            raise
+
+    def read(name: str) -> dict[str, Any] | None:
+        if name not in files:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(name if directory_fd is not None else files[name], flags, dir_fd=directory_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UnsafeRunPath(f"Unsafe run file: {run_id}/{name}") from exc
+            raise
+        with os.fdopen(fd, "rb") as stream:
+            if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise UnsafeRunPath(f"Unexpected run path type: {run_id}/{name}")
+            try:
+                payload = json.load(stream)
+            except (ValueError, RecursionError) as exc:
+                raise OSError(f"Unreadable {name} for run {run_id}") from exc
+        if isinstance(payload, dict) and isinstance(payload.get("status"), str) and (
+            payload["status"] == "running" or payload["status"] in TERMINAL_STATUSES
+        ):
+            return payload
+        raise OSError(f"Invalid {name} for run {run_id}")
+
+    try:
+        try:
+            summary = read("summary.json")
+        except OSError:
+            summary = None  # The full state can still be readable.
+        cancel_requested = ".cancelled" in files
+        terminal_summary = summary if summary and summary["status"] in TERMINAL_STATUSES else None
+        # The full state is written after the summary; external cancellation writes only the full state.
+        state = None
+        if with_events or cancel_requested or summary is None or terminal_summary:
+            try:
+                state = read("state.json")
+            except OSError:
+                if terminal_summary is not None:
+                    raise RunSnapshotPending(run_id, terminal_summary)
+                raise
+        snapshot = state or summary
+        if snapshot is None:
+            raise OSError(f"Run state is temporarily unavailable: {run_id}")
+        if observe_cancel and cancel_requested and snapshot["status"] == "running":
+            snapshot.update(status="cancelled", ok=False, error="Cancelled by user.")
+        return snapshot
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+class UnknownRunId(ValueError):
+    pass
+
+
+class RunWaitReader:
+    """Recheck short publication gaps and apparently dead owners before acting."""
+
+    grace_sec = 0.5
+
+    def __init__(self, data_dir: Path, *, with_events: bool = False) -> None:
+        self.data_dir = data_dir
+        self.with_events = with_events
+        self.snapshots: dict[str, dict[str, Any]] = {}
+        self.dead_since: dict[str, float] = {}
+        self.pending_since: dict[str, float] = {}
+
+    def poll_delay(self, maximum: float) -> float:
+        return min(maximum, self.grace_sec) if self.dead_since or self.pending_since else maximum
+
+    def read(self, run_id: str, now: float) -> dict[str, Any]:
+        waiting = {"run_id": run_id, "status": "running"}
+        try:
+            snapshot = read_run_snapshot(self.data_dir, run_id, with_events=self.with_events)
+        except RunSnapshotPending as exc:
+            if now < self.pending_since.setdefault(run_id, now) + self.grace_sec:
+                return self.snapshots.get(run_id, waiting)
+            snapshot = exc.terminal_summary
+        except OSError:
+            self.pending_since.pop(run_id, None)
+            return self.snapshots.get(run_id, waiting)
+        self.pending_since.pop(run_id, None)
+        if snapshot is None:
+            if run_id not in self.snapshots:
+                raise UnknownRunId(f"Unknown run_id: {run_id}")
+            snapshot = {**self.snapshots[run_id], "status": "error", "ok": False, "wait_reason": "state_disappeared",
+                        "error": f"Run state disappeared: {run_id}"}
+            self.dead_since.pop(run_id, None)
+        elif snapshot["status"] == "running" and not run_owner_alive(snapshot):
+            first_seen = self.dead_since.setdefault(run_id, now)
+            if now >= first_seen + self.grace_sec:
+                error = ("External CLI process exited unexpectedly." if snapshot.get("source") == "cli"
+                         else "MCP server restarted before this run completed.")
+                snapshot.update(status="error", ok=False, error=error, wait_reason="owner_exited")
+                self.dead_since.pop(run_id, None)
+        else:
+            self.dead_since.pop(run_id, None)
+        snapshot["run_id"] = run_id
+        self.snapshots[run_id] = snapshot
+        return snapshot
+
+
+def find_active_runs(data_dir: Path) -> list[str]:
+    """List active or unresolved run directories that should block a reload."""
+    active = []
+    try:
+        entries = list((data_dir / "runs").iterdir())
+    except FileNotFoundError:
+        return active
+    for entry in entries:
+        try:
+            mode = entry.lstat().st_mode
+            if not (S_ISDIR(mode) or S_ISLNK(mode)):
+                continue
+            snapshot = read_run_snapshot(data_dir, entry.name, with_events=True, observe_cancel=False)
+        except RunSnapshotPending:
+            try:
+                if any(entry.iterdir()):
+                    active.append(entry.name)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                active.append(entry.name)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            active.append(entry.name)
+        else:
+            if snapshot and snapshot["status"] == "running" and run_owner_alive(snapshot):
+                active.append(entry.name)
+    return sorted(active)
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite number of seconds")
+    return seconds
+
+
+def wait_for_runs(
+    data_dir: Path, run_ids: list[str], mode: str, timeout: float, poll_interval: float,
+) -> tuple[dict[str, Any], int]:
+    reader = RunWaitReader(data_dir)
+    started = now = time.monotonic()
+    deadline = started + timeout
+    runs: dict[str, dict[str, Any]] = {}
+    while True:
+        for run_id in run_ids:
+            if run_id not in runs or runs[run_id]["status"] == "running":
+                runs[run_id] = reader.read(run_id, now)
+        completed = [run_id for run_id in run_ids if runs[run_id]["status"] in TERMINAL_STATUSES]
+        running = [run_id for run_id in run_ids if run_id not in completed]
+        met = bool(completed) if mode == "any" else not running
+        now = time.monotonic()
+        if met or now >= deadline:
+            return {
+                "ok": met, "mode": mode, "timed_out": not met, "elapsed_sec": round(now - started, 2),
+                "completed_run_ids": completed, "running_run_ids": running,
+                "runs": {
+                    run_id: {"status": run["status"], **({"reason": run["wait_reason"]} if "wait_reason" in run else {})}
+                    for run_id, run in runs.items()
+                },
+            }, 0 if met else 124
+        interval = reader.poll_delay(poll_interval)
+        time.sleep(min(interval, deadline - now, threading.TIMEOUT_MAX))
+        now = time.monotonic()
+
+
+def _worktree_base(worktree: dict[str, Any] | None) -> str | None:
+    if isinstance(worktree, dict):
+        for key in ("base_repo", "repo_root"):
+            value = worktree.get(key)
+            if isinstance(value, str) and "\0" not in value and os.path.isabs(value):
+                return value
+    return None
+
+
+def _configured_git_checkout(gitdir: Path) -> Path:
+    config = configparser.RawConfigParser(strict=False, allow_no_value=True)
+    try:
+        with (gitdir / "config").open("rb") as stream:
+            config.read_string(os.fsdecode(stream.read()))
+        for section in config.sections():
+            if section.lower() == "core" and (worktree := config.get(section, "worktree", fallback=None)):
+                if worktree.startswith('"'):
+                    worktree = json.loads(worktree)
+                return (gitdir / worktree).resolve()
+    except (configparser.Error, OSError, RuntimeError, ValueError):
+        pass
+    return gitdir
+
+
+def _common_checkout(root: Path) -> Path:
+    """Resolve a linked worktree to its main checkout using Git's pointer files."""
+    marker = root / ".git"
+    if marker.is_dir():
+        return root
+    try:
+        with marker.open("rb") as stream:
+            pointer = os.fsdecode(stream.read(4096)).rstrip("\r\n")
+        target = pointer.removeprefix("gitdir:").removeprefix(" ")
+        if not pointer.startswith("gitdir:") or not target:
+            return root
+        gitdir = (root / target).resolve()
+        try:
+            with (gitdir / "commondir").open("rb") as stream:
+                common = os.fsdecode(stream.read(4096)).rstrip("\r\n")
+        except FileNotFoundError:
+            common = ""
+        common_dir = (gitdir / common).resolve()
+        if common and common_dir.name == ".git":
+            return common_dir.parent
+        return _configured_git_checkout(common_dir)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return root
+
+
+def _canonical_project_path(path: str, *, search_git: bool = True) -> str:
+    base = Path(path)
+    try:
+        base = base.resolve()
+        root = find_git_root_fast(base) if search_git and base.is_dir() else None
+        if root is not None:
+            base = _common_checkout(root)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return str(base)
+
+
 def resolve_project_identity(
     cwd: str | Path | None,
     worktree: dict[str, Any] | None = None,
     *,
     allow_git: bool = True,
 ) -> tuple[str | None, str | None]:
-    """Return (project_name, project_path) from worktree repo_root, git root, or cwd."""
-    base: Path | None = None
-    if isinstance(worktree, dict):
-        repo_root = worktree.get("repo_root")
-        if isinstance(repo_root, str) and repo_root.strip():
-            base = Path(repo_root.strip())
-    if base is None and cwd is not None:
-        raw = str(cwd).strip()
-        if raw:
-            base = Path(raw)
-    if base is None:
+    """Return (project_name, project_path) from the worktree base, Git markers, or cwd."""
+    raw = _worktree_base(worktree) or (str(cwd) if cwd is not None else "")
+    if not raw.strip():
         return None, None
-    try:
-        resolved = base.resolve() if base.exists() else base
-    except OSError:
-        resolved = base
-    if allow_git and resolved.is_dir():
-        fast_root = find_git_root_fast(resolved)
-        if fast_root is not None:
-            resolved = fast_root
-    project_path = str(resolved)
-    project_name = resolved.name or project_path
-    return project_name, project_path
+    path = _canonical_project_path(raw, search_git=allow_git)
+    return Path(path).name or path, path
 
 
 _TRANSCRIPT_PATH = Path(".system_generated") / "logs" / "transcript.jsonl"
@@ -1236,6 +1581,7 @@ class PanelStateSyncer:
         self.state: dict[str, Any] = {
             "run_id": self.run_id,
             "source": "cli",
+            "wrapper_pid": os.getpid(),
             "pid": None,
             "ok": False,
             "status": "running",
@@ -1295,13 +1641,15 @@ class PanelStateSyncer:
 
     def was_cancelled_externally(self) -> bool:
         try:
-            if self.cancel_marker.is_file():
-                return True
-            if not self.state_path.is_file():
+            data_dir = self.state_path.parent.parent.parent
+            checked = run_snapshot_paths(data_dir, self.run_id)
+            if checked is None:
                 return False
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return isinstance(data, dict) and data.get("status") == "cancelled"
-        except Exception:
+            if ".cancelled" in checked[1]:
+                return True
+            data = read_run_snapshot(data_dir, self.run_id, with_events=True)
+            return data is not None and data["status"] == "cancelled"
+        except (OSError, ValueError):
             return False
 
 
@@ -2018,8 +2366,18 @@ def _read_usage_rollout(
     return result
 
 
+class _UsageSnapshotStopped(Exception):
+    """Unwind a stopped refresh without publishing partial state."""
+
+
+def _check_usage_snapshot_stop(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise _UsageSnapshotStopped
+
+
 def _scan_usage_rollout(
     stream: BinaryIO, size: int, session_id: str, offset: int = 0, prefix: RolloutUsage | None = None,
+    *, stop: threading.Event | None = None,
 ) -> tuple[RolloutUsage | None, RolloutUsage | None, int]:
     turns = dict(prefix.turns) if prefix else {}
     responses = list(prefix.responses) if prefix else []
@@ -2031,6 +2389,7 @@ def _scan_usage_rollout(
     committed = offset
     stream.seek(offset)
     while offset < size:
+        _check_usage_snapshot_stop(stop)
         line = stream.readline(size - offset)
         if not line:
             break
@@ -2130,9 +2489,26 @@ def _rollout_index_stamp(directory: Path) -> int:
 def _usage_rollout_index(
     home: Path, stamp: tuple[int, ...], epoch: int
 ) -> dict[str, list[Path]]:
+    return _scan_usage_rollout_index(home)
+
+
+def _iter_usage_rollout_files(directory: Path, stop: threading.Event | None) -> Iterator[Path]:
+    if stop is None:
+        yield from directory.rglob("rollout-*.jsonl")
+        return
+    for root, _, files in os.walk(directory):
+        _check_usage_snapshot_stop(stop)
+        for name in files:
+            _check_usage_snapshot_stop(stop)
+            path = Path(root) / name
+            if path.match("rollout-*.jsonl"):
+                yield path
+
+
+def _scan_usage_rollout_index(home: Path, stop: threading.Event | None = None) -> dict[str, list[Path]]:
     paths: dict[str, list[Path]] = {}
     for directory in ("sessions", "archived_sessions"):
-        for path in (home / directory).rglob("rollout-*.jsonl"):
+        for path in _iter_usage_rollout_files(home / directory, stop):
             match = re.fullmatch(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)", path.stem)
             if match:
                 paths.setdefault(match[1], []).append(path)
@@ -2181,13 +2557,16 @@ def _missing_usage_steps(
 class UsageRollouts:
     """Attribute response usage to the Codex invocation that produced it."""
 
-    def __init__(self, codex_home: Path, cache: dict[str, Any] | None = None):
+    def __init__(
+        self, codex_home: Path, cache: dict[str, Any] | None = None, *, stop: threading.Event | None = None,
+    ):
         self.codex_home = codex_home
         self.paths: dict[str, list[Path]] | None = None
         self.cache = cache
         self.cached_home = cache.setdefault(str(codex_home), {"sessions": {}}) if cache is not None else None
         self.entries = self.cached_home["sessions"] if self.cached_home is not None else None
         self.loaded: dict[str, RolloutUsage | None] = {}
+        self.stop = stop
 
     def _paths_for(self, session_id: str) -> list[Path]:
         if self.paths is not None:
@@ -2202,19 +2581,29 @@ class UsageRollouts:
         else:
             index = self.cached_home.get("index", {})
             directories = index.get("directories")
-            if directories and all(_fingerprint(Path(path)) == stamp for path, stamp in directories.items()):
+            index_current = bool(directories)
+            for path, stamp in (directories or {}).items():
+                _check_usage_snapshot_stop(self.stop)
+                if _fingerprint(Path(path)) != stamp:
+                    index_current = False
+                    break
+            if index_current:
                 self.paths = {sid: list(map(Path, paths)) for sid, paths in index["paths"].items()}
             else:
                 directories = {}
                 for root in (sessions, archived):
                     directories[str(root)] = _fingerprint(root)
                     for path, dirs, _ in os.walk(root):
+                        _check_usage_snapshot_stop(self.stop)
                         for child in dirs:
                             directory = Path(path) / child
                             if not directory.is_symlink():
                                 directories[str(directory)] = _fingerprint(directory)
                 stamp = tuple(value[3] if value else 0 for value in directories.values())
-                self.paths = _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
+                self.paths = (
+                    _usage_rollout_index(self.codex_home, stamp, int(time.monotonic() / 2))
+                    if self.stop is None else _scan_usage_rollout_index(self.codex_home, self.stop)
+                )
                 self.cached_home["index"] = {
                     "directories": directories,
                     "paths": {sid: list(map(str, paths)) for sid, paths in self.paths.items()},
@@ -2222,6 +2611,7 @@ class UsageRollouts:
         return self.paths.get(session_id, [])
 
     def get(self, session_id: object) -> RolloutUsage | None:
+        _check_usage_snapshot_stop(self.stop)
         if not isinstance(session_id, str) or not session_id:
             return None
         if self.entries is None:
@@ -2245,6 +2635,7 @@ class UsageRollouts:
         result = None
         # Keep the same candidate ordering as the full parser, including after archive moves.
         for path in self._paths_for(session_id):
+            _check_usage_snapshot_stop(self.stop)
             try:
                 with path.open("rb") as stream:
                     stamp = _file_fingerprint(os.fstat(stream.fileno()))
@@ -2259,7 +2650,9 @@ class UsageRollouts:
                     if prefix is not None and stamp[2] == offset:
                         result, checkpoint, committed = prefix, prefix, offset
                     else:
-                        result, checkpoint, committed = _scan_usage_rollout(stream, stamp[2], session_id, offset, prefix)
+                        result, checkpoint, committed = _scan_usage_rollout(
+                            stream, stamp[2], session_id, offset, prefix, stop=self.stop,
+                        )
                     if checkpoint is not None and (prefix is None or committed != offset):
                         boundary = _prefix_boundary_digest(stream, committed)
             except OSError:
@@ -2322,11 +2715,13 @@ class UsageRollouts:
             parent = self.get(parent_id)
             ancestor_id, ancestor = parent_id, parent
             while ancestor is not None and ancestor_id not in lineage:
+                _check_usage_snapshot_stop(self.stop)
                 lineage.add(ancestor_id)
                 response_ids.update(r.response_id for _, r, _ in ancestor.responses)
                 ancestor_id = ancestor.parent_id
                 ancestor = self.get(ancestor_id)
             for turn_id, response, turn_cumulative in rollout.responses:
+                _check_usage_snapshot_stop(self.stop)
                 owned = turn_id in scoped_turns if turn_id in rollout.turns or explicit_turns else (
                     response.timestamp < next_start and turn_id not in other_turns
                 )
@@ -2361,6 +2756,7 @@ class UsageRollouts:
                 ), baseline)
 
         for entry in run.get("usage_stream_responses") or ():
+            _check_usage_snapshot_stop(self.stop)
             response_id, timestamp, usage = entry
             if response_id not in response_ids:
                 responses.setdefault(response_id, UsageResponse(response_id, timestamp, usage))
@@ -2380,6 +2776,7 @@ class UsageRollouts:
             return {}
 
         for timestamp, cumulative in run.get("usage_stream_snapshots") or ():
+            _check_usage_snapshot_stop(self.stop)
             # A rollout supplies the canonical sample timestamps. A later stream sample may
             # extend that prefix when the rollout omits a final usage event.
             if not samples or (
@@ -2450,7 +2847,59 @@ class UsageRollouts:
         return {}
 
 
-def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any]:
+def _project_path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _usage_project_metadata(summary: dict[str, Any], cache: dict[str, str]) -> dict[str, Any]:
+    stored = summary.get("project_path")
+    # A canonicalized cwd stays an inference when its ledger row is read back.
+    candidates = (
+        (_worktree_base(summary.get("worktree")), False),
+        (stored, summary.get("project_inferred") is True),
+        (summary.get("cwd"), True),
+    )
+    for raw, inferred in candidates:
+        if not isinstance(raw, str) or "\0" in raw or not os.path.isabs(raw):
+            continue
+        if raw not in cache:
+            cache[raw] = _canonical_project_path(raw)
+        path = cache[raw]
+        name = summary.get("project_name")
+        if not (isinstance(name, str) and name.strip() and isinstance(stored, str)
+                and _project_path_key(stored) == _project_path_key(path)):
+            basename = Path(path).name
+            name = basename if basename.strip() else path
+        return {"project_path": path, "project_name": name, "project_inferred": inferred}
+    return {}
+
+
+def _project_key(record: dict[str, Any]) -> str:
+    path = record.get("project_path")
+    return _project_path_key(path) if path else UNKNOWN_PROJECT
+
+
+def _has_explicit_usage_project(record: dict[str, Any]) -> bool:
+    return bool(record.get("project_path")) and record.get("project_inferred") is not True
+
+
+def _merge_usage_project(
+    row: dict[str, Any], preferred: dict[str, Any], fallback: dict[str, Any],
+) -> dict[str, Any]:
+    project = preferred
+    if not preferred.get("project_path") or (
+        _has_explicit_usage_project(fallback) and not _has_explicit_usage_project(preferred)
+    ):
+        project = fallback
+    if project.get("project_path"):
+        row.update(project_path=project["project_path"], project_name=project["project_name"],
+                   project_inferred=project.get("project_inferred") is True)
+    return row
+
+
+def build_usage_record(
+    summary: dict[str, Any], *, source: str, project_cache: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Build a normalized usage ledger entry from a run summary or persisted state dict."""
     raw_model = summary.get("model")
     model_name = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
@@ -2459,6 +2908,7 @@ def build_usage_record(summary: dict[str, Any], *, source: str) -> dict[str, Any
         duration = summary.get("elapsed_sec")
     tokens_used = summary.get("tokens_used")
     return {
+        **_usage_project_metadata(summary, project_cache if project_cache is not None else {}),
         **{
             key: summary[key]
             for key in (
@@ -2773,15 +3223,23 @@ def _aggregate_usage_buckets(records: list[dict[str, Any]]) -> dict[str, Any]:
     return _usage_totals(counts, duration)
 
 
-def _usage_disk_manifest(data_dir: Path) -> dict[str, list[Any]]:
+def _usage_disk_manifest(data_dir: Path, *, stop: threading.Event | None = None) -> dict[str, list[Any]]:
     entries = {}
     try:
         for child in (data_dir / "runs").iterdir():
-            if not child.is_dir():
+            _check_usage_snapshot_stop(stop)
+            try:
+                checked = run_snapshot_paths(data_dir, child.name)
+            except (OSError, ValueError):
+                continue
+            if checked is None:
                 continue
             for name in ("summary.json", "state.json"):
+                target = checked[1].get(name)
+                if target is None:
+                    continue
                 try:
-                    info = (child / name).stat()
+                    info = target.lstat()
                 except OSError:
                     continue
                 if S_ISREG(info.st_mode):
@@ -2794,15 +3252,24 @@ def _usage_disk_manifest(data_dir: Path) -> dict[str, list[Any]]:
 
 def _usage_disk_records(
     data_dir: Path, manifest: dict[str, list[Any]], previous: dict[str, Any],
+    *, stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     entries = {}
+    project_cache: dict[str, str] = {}
     for run_id, (name, stamp) in manifest.items():
+        _check_usage_snapshot_stop(stop)
         old = previous.get(run_id, {})
-        if old.get("name") == name and old.get("fingerprint") == stamp:
+        state_path = data_dir / "runs" / run_id / "state.json"
+        if (old.get("name") == name and old.get("fingerprint") == stamp
+                and ("project_state_fingerprint" not in old
+                     or old["project_state_fingerprint"] == _fingerprint(state_path))):
             entries[run_id] = old
             continue
-        path = data_dir / "runs" / run_id / name
         try:
+            checked = run_snapshot_paths(data_dir, run_id)
+            path = checked[1].get(name) if checked else None
+            if path is None:
+                continue
             with path.open("r", encoding="utf-8") as stream:
                 raw = json.load(stream)
                 actual = _file_fingerprint(os.fstat(stream.fileno()))
@@ -2810,9 +3277,27 @@ def _usage_disk_records(
             continue
         if isinstance(raw, dict):
             raw.setdefault("run_id", run_id)
-            summary = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-            summary.update({key: raw[key] for key in ("pid", "server_pid", "project_path", "project_id", "cwd") if key in raw})
-            entries[run_id] = dict(name=name, fingerprint=actual, summary=summary)
+            summary = build_usage_record(raw, source=str(raw.get("source") or "mcp"), project_cache=project_cache)
+            summary.update({
+                key: raw[key] for key in ("pid", "server_pid", "wrapper_pid", "project_id", "cwd")
+                if key in raw
+            })
+            entry = dict(name=name, fingerprint=actual, summary=summary)
+            if name == "summary.json" and not _has_explicit_usage_project(summary):
+                _check_usage_snapshot_stop(stop)
+                state = checked[1].get("state.json")
+                entry["project_state_fingerprint"] = _fingerprint(state_path)
+                if state is not None:
+                    try:
+                        with state.open("r", encoding="utf-8") as stream:
+                            raw_state = json.load(stream)
+                            entry["project_state_fingerprint"] = _file_fingerprint(os.fstat(stream.fileno()))
+                    except (OSError, ValueError, RecursionError):
+                        pass
+                    else:
+                        if isinstance(raw_state, dict):
+                            _merge_usage_project(summary, summary, _usage_project_metadata(raw_state, project_cache))
+            entries[run_id] = entry
     return entries
 
 
@@ -2823,26 +3308,28 @@ def _merge_usage_sources(
     for entry in disk.values():
         raw = entry["summary"]
         rec = dict(raw)
-        for field in ("pid", "server_pid", "project_path", "project_id", "cwd"):
+        for field in ("pid", "server_pid", "wrapper_pid", "project_id", "cwd"):
             rec.pop(field, None)
-        existing = by_run_id.get(rec["run_id"])
-        if existing is not None and existing.get("status") in TERMINAL_STATUSES:
+        existing = by_run_id.get(rec["run_id"], {})
+        if existing.get("status") in TERMINAL_STATUSES:
             # Older ledger rows omit session IDs needed to find their rollouts.
             rec.update(existing)
-        by_run_id[rec["run_id"]] = rec
+        by_run_id[rec["run_id"]] = _merge_usage_project(rec, raw, existing)
+    project_cache: dict[str, str] = {}
     for raw in live_records or ():
         if not isinstance(raw, dict) or not raw.get("run_id"):
             continue
-        rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
+        rec = build_usage_record(raw, source=str(raw.get("source") or "mcp"), project_cache=project_cache)
         saved = by_run_id.get(rec["run_id"], {})
         if saved.get("status") in TERMINAL_STATUSES and (
             saved.get("usage_repaired")
             or (saved.get("usage_accounting_version") == USAGE_ACCOUNTING_VERSION
                 and rec.get("usage_accounting_version") != USAGE_ACCOUNTING_VERSION)
         ):
-            by_run_id[rec["run_id"]] = {**rec, **saved}
+            merged = {**rec, **saved}
         else:
-            by_run_id[rec["run_id"]] = {**saved, **rec}
+            merged = {**saved, **rec}
+        by_run_id[rec["run_id"]] = _merge_usage_project(merged, rec, saved)
     return by_run_id
 
 
@@ -2853,7 +3340,9 @@ def _ledger_generation(data_dir: Path) -> str | None:
         return None
 
 
-def _usage_ledger_view(data_dir: Path, previous: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _usage_ledger_view(
+    data_dir: Path, previous: dict[str, Any], *, stop: threading.Event | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     path = data_dir / USAGE_LEDGER_FILENAME
     generation = _ledger_generation(data_dir)
     offset = 0
@@ -2861,6 +3350,7 @@ def _usage_ledger_view(data_dir: Path, previous: dict[str, Any]) -> tuple[dict[s
     pending = None
     append_epoch = None
     boundary = None
+    project_cache: dict[str, str] = {}
     stamp = _fingerprint(path)
     if stamp is not None:
         try:
@@ -2885,14 +3375,19 @@ def _usage_ledger_view(data_dir: Path, previous: dict[str, Any]) -> tuple[dict[s
                 stream.seek(offset)
                 end = stamp[2]
                 while offset < end:
+                    _check_usage_snapshot_stop(stop)
                     line = stream.readline(end - offset)
                     if not line:
                         break
                     raw = _read_ledger_row(line)
-                    if raw is not None and _prefer_ledger_row(rows.get(raw["run_id"], {}), raw):
-                        row = build_usage_record(raw, source=str(raw.get("source") or "mcp"))
-                    else:
-                        row = None
+                    row = None
+                    if raw is not None:
+                        prior = rows.get(raw["run_id"], {})
+                        candidate = build_usage_record(
+                            raw, source=str(raw.get("source") or "mcp"), project_cache=project_cache,
+                        )
+                        winner = candidate if _prefer_ledger_row(prior, raw) else dict(prior)
+                        row = _merge_usage_project(winner, candidate, prior)
                     if not line.endswith(b"\n"):
                         pending = row
                         break
@@ -2939,6 +3434,7 @@ def _reconcile_usage_records(
     homes = {rollouts.codex_home: rollouts}
     groups: dict[tuple[Path, str], list[tuple[float, str, dict[str, Any]]]] = {}
     for run_id, run in records.items():
+        _check_usage_snapshot_stop(rollouts.stop)
         home = usage_codex_home(run, rollouts.codex_home)
         session_id = run.get("session_id") or run.get("resume_session_id") or run_id
         groups.setdefault((home, session_id), []).append((_parse_record_timestamp(run) or 0, run_id, run))
@@ -2948,6 +3444,7 @@ def _reconcile_usage_records(
         items.sort(key=lambda item: (item[0], item[1]))
         starts = [start for start, _, _ in items]
         for start, run_id, run in items:
+            _check_usage_snapshot_stop(rollouts.stop)
             if only_run_id is not None and run_id != only_run_id:
                 continue
             if not repair and _has_final_usage(run):
@@ -2956,6 +3453,7 @@ def _reconcile_usage_records(
             other_turns: set[str] = set()
             overlapping = False
             for peer_start, peer_id, peer in items:
+                _check_usage_snapshot_stop(rollouts.stop)
                 if peer_id == run_id:
                     continue
                 other_turns.update(peer.get("usage_turn_ids") or ())
@@ -2964,7 +3462,7 @@ def _reconcile_usage_records(
             after = bisect_right(starts, start)
             next_start = starts[after] if after < len(starts) else float("inf")
             if home not in homes:
-                homes[home] = UsageRollouts(home, rollouts.cache)
+                homes[home] = UsageRollouts(home, rollouts.cache, stop=rollouts.stop)
             run.update(homes[home].account(
                 run, next_start=next_start, other_turns=frozenset(other_turns), overlapping=overlapping,
             ))
@@ -2994,12 +3492,13 @@ def _dated_usage_records(
     """Place usage by response day and count each run once, on its start day."""
     seen: set[str] = set()
     for run in sorted(records, key=lambda rec: _parse_record_timestamp(rec) or 0):
+        project_key = _project_key(run)
         started = _parse_record_timestamp(run)
         run_day = datetime.fromtimestamp(started).date() if started is not None else None
         responses = run.get("usage_responses")
         steps = run.get("usage_steps")
         if not isinstance(responses, list) and not isinstance(steps, list):
-            yield run_day, run
+            yield run_day, {**run, "project_key": project_key}
             continue
         by_day: dict[date, list[dict[str, int]]] = {}
         for item in responses or ():
@@ -3025,14 +3524,14 @@ def _dated_usage_records(
         remainder = run.get("usage_unattributed") or 0
         remainder_day = datetime.fromtimestamp(run["finished_at"]).date() if remainder and run.get("finished_at") else run_day
         yield run_day, {
-            **run, "usage": _sum_usage(by_day.pop(run_day, [])),
+            **run, "project_key": project_key, "usage": _sum_usage(by_day.pop(run_day, [])),
             "usage_unattributed": remainder if remainder_day == run_day else 0,
         }
         if remainder_day != run_day and remainder_day is not None:
             by_day.setdefault(remainder_day, [])
         for day, usages in by_day.items():
             yield day, {
-                "model": run["model"], "count_run": False, "usage": _sum_usage(usages),
+                "model": run["model"], "project_key": project_key, "count_run": False, "usage": _sum_usage(usages),
                 "usage_unattributed": remainder if day == remainder_day else 0,
             }
 
@@ -3087,10 +3586,16 @@ def _repair_usage_locked(data_dir: Path, codex_home: Path | None) -> dict[str, i
                 _replace_usage_ledger(backup, previous)
             _replace_usage_ledger(path, b"".join(lines))
     for run_id, rec in terminal.items():
-        if Path(run_id).name != run_id or run_id in (".", ".."):
+        try:
+            checked = run_snapshot_paths(data_dir, run_id)
+        except (OSError, ValueError):
+            continue
+        if checked is None:
             continue
         for name in ("summary.json", "state.json"):
-            target = data_dir / "runs" / run_id / name
+            target = checked[1].get(name)
+            if target is None:
+                continue
             try:
                 original = json.loads(target.read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError):
@@ -3134,6 +3639,51 @@ def _snapshot_bytes(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _valid_snapshot_buckets(buckets: dict[str, Any], projects: dict[str, Any], order: list[Any]) -> bool:
+    if any(not isinstance(run_id, str) for run_id in order):
+        return False
+    run_ids = set(order)
+    if len(run_ids) != len(order):
+        return False
+    for key, project in projects.items():
+        if not isinstance(project, list) or len(project) != 2:
+            return False
+        name, path = project
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if key == UNKNOWN_PROJECT:
+            if path is not None:
+                return False
+        elif not isinstance(path, str) or "\0" in path or not os.path.isabs(path) or _project_path_key(path) != key:
+            return False
+    required_counts = set(USAGE_COUNT_FIELDS)
+    used_projects: set[str] = set()
+    for day, models in buckets.items():
+        if (day and date.fromisoformat(day).isoformat() != day) or not isinstance(models, dict) or not models:
+            return False
+        for model, buckets_by_project in models.items():
+            if not model.strip() or not isinstance(buckets_by_project, dict) or not buckets_by_project:
+                return False
+            for key, bucket in buckets_by_project.items():
+                if key not in projects or not isinstance(bucket, dict):
+                    return False
+                used_projects.add(key)
+                if type(bucket.get("row_count")) is not int or bucket["row_count"] <= 0:
+                    return False
+                counts, durations = bucket.get("counts"), bucket.get("durations")
+                if (
+                    not isinstance(counts, dict) or counts.keys() != required_counts
+                    or any(type(count) is not int for count in counts.values())
+                    or not isinstance(durations, dict)
+                    or any(
+                        run_id not in run_ids or type(duration) not in (int, float) or not math.isfinite(duration)
+                        for run_id, duration in durations.items()
+                    )
+                ):
+                    return False
+    return used_projects == projects.keys()
+
+
 @lru_cache(maxsize=4)
 def _read_usage_snapshot(path: Path, stamp: tuple[int, ...]) -> dict[str, Any] | None:
     try:
@@ -3143,21 +3693,32 @@ def _read_usage_snapshot(path: Path, stamp: tuple[int, ...]) -> dict[str, Any] |
             return None
         if (
             snapshot["snapshot_version"] != USAGE_SNAPSHOT_VERSION
+            or snapshot.get("project_attribution_version") != USAGE_PROJECT_ATTRIBUTION_VERSION
             or snapshot["accounting_version"] != USAGE_ACCOUNTING_VERSION
             or snapshot["parser_version"] != USAGE_ROLLOUT_PARSER_VERSION
             or snapshot["data_dir"] != str(path.parent)
+            or type(snapshot["created_at_utc"]) not in (int, float)
+            or not math.isfinite(snapshot["created_at_utc"])
+            or not all(isinstance(snapshot[key], dict) for key in ("ledger", "disk", "rollouts", "buckets", "projects"))
+            or "generation" not in snapshot["ledger"]
+            or not all(isinstance(snapshot[key], list) for key in ("order", "mutable_run_ids"))
+            or not _valid_snapshot_buckets(snapshot["buckets"], snapshot["projects"], snapshot["order"])
         ):
             return None
         return snapshot
-    except (OSError, ValueError, UnicodeError, TypeError, AttributeError, KeyError, RecursionError):
+    except (OSError, ValueError, UnicodeError, TypeError, AttributeError, KeyError, RecursionError, OverflowError):
         return None
 
 
-def load_usage_snapshot(data_dir: Path) -> dict[str, Any] | None:
+def load_usage_snapshot(data_dir: Path, *, require_current_timezone: bool = False) -> dict[str, Any] | None:
     path = data_dir.resolve() / USAGE_SNAPSHOT_FILENAME
     stamp = _fingerprint(path)
     snapshot = _read_usage_snapshot(path, tuple(stamp)) if stamp else None
-    if snapshot and snapshot["ledger"]["generation"] == _ledger_generation(path.parent):
+    if (
+        snapshot
+        and snapshot["ledger"]["generation"] == _ledger_generation(path.parent)
+        and (not require_current_timezone or snapshot.get("timezone") == _timezone_identity())
+    ):
         return snapshot
     return None
 
@@ -3190,9 +3751,22 @@ def _response_candidates(run: dict[str, Any]) -> set[str]:
     return ids
 
 
+def _usage_projects(records: Iterable[dict[str, Any]]) -> dict[str, list[str | None]]:
+    projects: dict[str, list[str | None]] = {}
+    for record in records:
+        key = _project_key(record)
+        if key == UNKNOWN_PROJECT:
+            projects[key] = ["Unknown project", None]
+        else:
+            identity = [record["project_name"], record["project_path"]]
+            if key not in projects or identity < projects[key]:
+                projects[key] = identity
+    return projects
+
+
 def _dated_usage_view(
     records: dict[str, Any], previous: dict[str, Any], timezone_matches: bool,
-    default_home: Path,
+    default_home: Path, *, stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     old_records = previous.get("runs_by_id", {}) if timezone_matches else {}
     candidates = dict(previous.get("response_candidates", {})) if old_records else {}
@@ -3204,6 +3778,7 @@ def _dated_usage_view(
     removed = old_records.keys() - records.keys()
     touched: dict[str, set[str]] = {}
     for rid in dirty | removed:
+        _check_usage_snapshot_stop(stop)
         old_ids = _response_candidates(old_records.get(rid, {}))
         new_ids = _response_candidates(records.get(rid, {}))
         for response_id in old_ids ^ new_ids:
@@ -3222,6 +3797,7 @@ def _dated_usage_view(
             if len(related) > 1:
                 touched.setdefault(response_id, set(related))
     for response_id, related in touched.items():
+        _check_usage_snapshot_stop(stop)
         old_owner = owners.get(response_id)
         if related:
             candidates[response_id] = sorted(related, key=rank.__getitem__)
@@ -3234,14 +3810,18 @@ def _dated_usage_view(
         if old_owner != new_owner:
             dirty.update(rid for rid in (old_owner, new_owner) if rid in records)
 
-    buckets = {day: dict(models) for day, models in previous.get("buckets", {}).items()} if old_records else {}
-    touched_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    buckets = {
+        day: {model: dict(projects) for model, projects in models.items()}
+        for day, models in previous.get("buckets", {}).items()
+    } if old_records else {}
+    touched_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def apply_row(run_id: str, day: str | None, row: dict[str, Any], sign: int) -> None:
         day_key, model = day or "", row["model"]
-        key = day_key, model
+        project = row["project_key"]
+        key = day_key, model, project
         if key not in touched_buckets:
-            current = buckets.get(day_key, {}).get(model)
+            current = buckets.get(day_key, {}).get(model, {}).get(project)
             touched_buckets[key] = {
                 "row_count": current["row_count"] if current else 0,
                 "counts": dict(current["counts"]) if current else dict.fromkeys(USAGE_COUNT_FIELDS, 0),
@@ -3259,47 +3839,55 @@ def _dated_usage_view(
             bucket["durations"][run_id] = float(duration)
 
     for rid in removed | dirty:
+        _check_usage_snapshot_stop(stop)
         for day, row in dated.pop(rid, ()):
             apply_row(rid, day, row, -1)
     for rid in dirty:
+        _check_usage_snapshot_stop(stop)
         dated[rid] = []
         for day, row in _dated_usage_records([records[rid]], owners):
             compact = {
                 key: row[key] for key in (
-                    "model", "status", "count_run", "usage_accounting", "duration_sec",
+                    "model", "project_key", "status", "count_run", "usage_accounting", "duration_sec",
                     "usage", "tokens_used", "usage_unattributed",
                 ) if key in row
             }
             day_key = day.isoformat() if day is not None else None
             dated[rid].append([day_key, compact])
             apply_row(rid, day_key, compact, 1)
-    for (day, model), bucket in touched_buckets.items():
+    for (day, model, project), bucket in touched_buckets.items():
+        _check_usage_snapshot_stop(stop)
         if bucket["row_count"]:
-            buckets.setdefault(day, {})[model] = bucket
-        elif day in buckets:
-            buckets[day].pop(model, None)
+            buckets.setdefault(day, {}).setdefault(model, {})[project] = bucket
+        elif model in buckets.get(day, {}):
+            buckets[day][model].pop(project, None)
+            if not buckets[day][model]:
+                del buckets[day][model]
             if not buckets[day]:
                 del buckets[day]
     return dict(runs_by_id=records, order=order, response_candidates=candidates,
-                response_owners=owners, dated=dated, buckets=buckets, default_codex_home=str(default_home))
+                response_owners=owners, dated=dated, buckets=buckets, projects=_usage_projects(records.values()),
+                default_codex_home=str(default_home))
 
 
 def _iter_dated_view(view: dict[str, Any]) -> Iterator[tuple[date | None, dict[str, Any]]]:
     rank = {rid: i for i, rid in enumerate(view["order"])}
     for day, models in view["buckets"].items():
         local_day = date.fromisoformat(day) if day else None
-        for model, bucket in models.items():
-            yield local_day, {
-                "model": model, "bucket_counts": bucket["counts"],
-                "ordered_durations": [(rank[rid], duration) for rid, duration in bucket["durations"].items()],
-            }
+        for model, projects in models.items():
+            for project, bucket in projects.items():
+                yield local_day, {
+                    "model": model, "project_key": project, "bucket_counts": bucket["counts"],
+                    "ordered_durations": [(rank[rid], duration) for rid, duration in bucket["durations"].items()],
+                }
 
 
 def _incremental_usage_view(
     previous: dict[str, Any], default_home: Path,
     ledger: dict[str, Any], disk: dict[str, Any], live_records: list[dict[str, Any]] | None = None,
-    *, checkpoint: bool = False,
+    *, checkpoint: bool = False, stop: threading.Event | None = None,
 ) -> dict[str, Any]:
+    _check_usage_snapshot_stop(stop)
     timezone = _timezone_identity()
     records = _merge_usage_sources(ledger, disk, live_records)
     mutable = {
@@ -3309,18 +3897,19 @@ def _incremental_usage_view(
         or (rid in disk and disk[rid]["summary"].get("status") != row["status"])
     }
     cache = _copy_rollout_cache(previous) if previous else {}
-    rollouts = UsageRollouts(default_home, cache)
+    rollouts = UsageRollouts(default_home, cache, stop=stop)
     _reconcile_usage_records(records, rollouts)
     if checkpoint:
         # Verified rows normally skip rollout reads. Capture their session baselines
         # once so a subsequent resume or fork can seek past the checkpoint.
         homes = {default_home: rollouts}
         for record in records.values():
+            _check_usage_snapshot_stop(stop)
             if record.get("ephemeral"):
                 continue
             home = usage_codex_home(record, default_home)
             if home not in homes:
-                homes[home] = UsageRollouts(home, cache)
+                homes[home] = UsageRollouts(home, cache, stop=stop)
             reader = homes[home]
             for session in (record.get("session_id") or record.get("resume_session_id"),
                             record.get("fork_from_session_id")):
@@ -3330,7 +3919,7 @@ def _incremental_usage_view(
                     parsed = reader.get(session)
                     session = parsed.parent_id if parsed else None
 
-    view = _dated_usage_view(records, previous, timezone == previous.get("timezone"), default_home)
+    view = _dated_usage_view(records, previous, timezone == previous.get("timezone"), default_home, stop=stop)
     view.update(timezone=timezone, mutable_run_ids=sorted(mutable), rollouts=cache,
                 codex_homes=sorted(set(cache) | {str(default_home)}))
     return view
@@ -3341,10 +3930,13 @@ def refresh_usage_snapshot(
     stop: threading.Event | None = None,
 ) -> bool:
     """Publish one validated checkpoint. Return whether the file was replaced."""
-    for _ in range(3):
-        written = _refresh_usage_snapshot(data_dir.resolve(), rebuild, codex_home, stop)
-        if written is not None:
-            return written
+    try:
+        for _ in range(3):
+            written = _refresh_usage_snapshot(data_dir.resolve(), rebuild, codex_home, stop)
+            if written is not None:
+                return written
+    except _UsageSnapshotStopped:
+        return False
     if stop is not None:
         return False
     raise OSError("Usage sources changed during snapshot publication. Retry the snapshot.")
@@ -3353,30 +3945,34 @@ def refresh_usage_snapshot(
 def _refresh_usage_snapshot(
     data_dir: Path, rebuild: bool, codex_home: Path | None, stop: threading.Event | None,
 ) -> bool | None:
-    if stop is not None and stop.is_set():
-        return False
+    _check_usage_snapshot_stop(stop)
     blocking = stop is None
     with _usage_file_lock(data_dir, ".usage_snapshot.lock", blocking=blocking) as acquired:
-        if not acquired or (stop is not None and stop.is_set()):
+        if not acquired:
             return False
+        _check_usage_snapshot_stop(stop)
         previous = {} if rebuild else (load_usage_snapshot(data_dir) or {})
         with _usage_ledger_lock(data_dir, blocking=blocking) as acquired:
-            if not acquired or (stop is not None and stop.is_set()):
+            if not acquired:
                 return False
-            ledger_state, ledger = _usage_ledger_view(data_dir, previous.get("ledger", {}))
+            _check_usage_snapshot_stop(stop)
+            ledger_state, ledger = _usage_ledger_view(data_dir, previous.get("ledger", {}), stop=stop)
+            _check_usage_snapshot_stop(stop)
             if ledger_state["fingerprint"] is not None and ledger_state["append_epoch"] is None:
                 witness = _ledger_append_stamp(data_dir)
                 if witness.get("fingerprint") == ledger_state["fingerprint"] and witness.get("epoch"):
                     ledger_state["append_epoch"] = witness["epoch"]
                 else:
                     ledger_state["append_epoch"] = _mark_ledger_append(data_dir, ledger_state["fingerprint"])
-            manifest = _usage_disk_manifest(data_dir)
-        disk = _usage_disk_records(data_dir, manifest, previous.get("disk", {}))
+            manifest = _usage_disk_manifest(data_dir, stop=stop)
+        disk = _usage_disk_records(data_dir, manifest, previous.get("disk", {}), stop=stop)
         snapshot = _incremental_usage_view(
-            previous, codex_home or get_codex_home(), ledger, disk, checkpoint=True,
+            previous, codex_home or get_codex_home(), ledger, disk, checkpoint=True, stop=stop,
         )
+        _check_usage_snapshot_stop(stop)
         snapshot.update(
-            snapshot_version=USAGE_SNAPSHOT_VERSION, accounting_version=USAGE_ACCOUNTING_VERSION,
+            snapshot_version=USAGE_SNAPSHOT_VERSION, project_attribution_version=USAGE_PROJECT_ATTRIBUTION_VERSION,
+            accounting_version=USAGE_ACCOUNTING_VERSION,
             parser_version=USAGE_ROLLOUT_PARSER_VERSION, data_dir=str(data_dir), ledger=ledger_state, disk=disk,
         )
         if not rebuild and snapshot == {k: v for k, v in previous.items() if k != "created_at_utc"}:
@@ -3385,11 +3981,11 @@ def _refresh_usage_snapshot(
         checksum = hashlib.sha256(_snapshot_bytes(snapshot)).hexdigest()
         content = _snapshot_bytes({**snapshot, "checksum": checksum})
         target = data_dir / USAGE_SNAPSHOT_FILENAME
-        if stop is not None and stop.is_set():
-            return False
+        _check_usage_snapshot_stop(stop)
         with _stage_usage_write(target, content) as staged, _usage_ledger_lock(data_dir, blocking=blocking) as acquired:
-            if not acquired or (stop is not None and stop.is_set()):
+            if not acquired:
                 return False
+            _check_usage_snapshot_stop(stop)
             if _ledger_generation(data_dir) != ledger_state["generation"]:
                 return None
             ledger_path = data_dir / USAGE_LEDGER_FILENAME
@@ -3409,11 +4005,16 @@ def _refresh_usage_snapshot(
                     return None
             mutable = set(snapshot["mutable_run_ids"])
             for rid, entry in disk.items():
+                _check_usage_snapshot_stop(stop)
                 if entry["summary"]["run_id"] in mutable:
                     continue
                 path = data_dir / "runs" / rid / entry["name"]
                 if _fingerprint(path) != entry["fingerprint"]:
                     return None
+                if ("project_state_fingerprint" in entry
+                        and _fingerprint(path.with_name("state.json")) != entry["project_state_fingerprint"]):
+                    return None
+            _check_usage_snapshot_stop(stop)
             _publish_usage_file(staged, target, sync_directory=True)
         return True
 
@@ -3423,30 +4024,115 @@ def collect_usage_stats(
     *,
     period: str = "all",
     model_filter: str | None = None,
+    project_filter: str | None = None,
     live_records: list[dict[str, Any]] | None = None,
     codex_home: Path | None = None,
     use_snapshot: bool = True,
+    mode: str | None = None,
 ) -> dict[str, Any]:
-    """Aggregate reconciled usage from the ledger, disk, and live runs."""
+    """Read cached aggregates or reconcile current usage. Explicit modes include source metadata."""
     if period not in ("all", "today", "7d", "30d"):
         raise ValueError("'period' must be one of: all, today, 7d, 30d.")
-    default_home = codex_home or get_codex_home()
-    snapshot = load_usage_snapshot(data_dir) if use_snapshot else None
-    if snapshot:
-        _, ledger = _usage_ledger_view(data_dir, snapshot["ledger"])
-        disk = _usage_disk_records(data_dir, _usage_disk_manifest(data_dir), snapshot["disk"])
-        view = _incremental_usage_view(snapshot, default_home, ledger, disk, live_records)
-        dated_records = _iter_dated_view(view)
-    else:
-        _, by_run_id = _load_usage_records(data_dir, live_records)
-        _reconcile_usage_records(by_run_id, UsageRollouts(default_home))
-        dated_records = _dated_usage_records(by_run_id.values())
-
+    if mode not in (None, "full", "snapshot"):
+        raise ValueError("'mode' must be one of: full, snapshot.")
     normalized_filter = (
         model_filter.strip()
         if isinstance(model_filter, str) and model_filter.strip()
         else None
     )
+    project_filter = _normalize_project_filter(project_filter)
+    if mode == "snapshot":
+        snapshot = load_usage_snapshot(data_dir, require_current_timezone=True)
+        miss = {
+            "period": period, "model_filter": normalized_filter, "project_filter": project_filter,
+            "source": "snapshot_miss",
+            "snapshot_available": False, "is_stale": True,
+        }
+        if snapshot is None:
+            return miss
+        stats = _render_usage_stats(
+            data_dir, period, normalized_filter, project_filter, snapshot["projects"], _iter_dated_view(snapshot),
+        )
+        return {
+            **stats, "source": "snapshot", "snapshot_available": True, "is_stale": True,
+            "snapshot_created_at": snapshot["created_at_utc"],
+        }
+
+    default_home = codex_home or get_codex_home()
+    snapshot = load_usage_snapshot(data_dir) if use_snapshot else None
+    compatible = False
+    if snapshot:
+        _, ledger = _usage_ledger_view(data_dir, snapshot["ledger"])
+        disk = _usage_disk_records(data_dir, _usage_disk_manifest(data_dir), snapshot["disk"])
+        view = _incremental_usage_view(snapshot, default_home, ledger, disk, live_records)
+        dated_records = _iter_dated_view(view)
+        projects = view["projects"]
+        compatible = view["timezone"] == snapshot.get("timezone")
+    else:
+        _, by_run_id = _load_usage_records(data_dir, live_records)
+        _reconcile_usage_records(by_run_id, UsageRollouts(default_home))
+        dated_records = _dated_usage_records(by_run_id.values())
+        projects = _usage_projects(by_run_id.values())
+
+    stats = _render_usage_stats(data_dir, period, normalized_filter, project_filter, projects, dated_records)
+    if mode == "full":
+        stats.update(source="full", is_stale=False, snapshot_available=compatible)
+        if compatible and snapshot is not None:
+            stats["snapshot_created_at"] = snapshot["created_at_utc"]
+    return stats
+
+
+def _normalize_project_filter(project: str | None) -> str | None:
+    if project is None:
+        return None
+    if not isinstance(project, str) or not project.strip() or "\0" in project:
+        raise ValueError("'project' must be a non-blank string or null.")
+    return _project_path_key(project) if os.path.isabs(project) else project
+
+
+def _project_aliases(name: str, path: str | None) -> set[str]:
+    basename = os.path.basename(path) if path else ""
+    return {name, basename} if basename else {name}
+
+
+def _project_catalog(projects: dict[str, list[str | None]]) -> dict[str, dict[str, Any]]:
+    alias_counts: dict[str, int] = {}
+    for name, path in projects.values():
+        for alias in _project_aliases(name, path):
+            alias_counts[alias] = alias_counts.get(alias, 0) + 1
+    catalog = {}
+    for key, (name, path) in projects.items():
+        ambiguous = any(alias_counts[alias] > 1 for alias in _project_aliases(name, path))
+        label = f"{name} — {path}" if path is not None and ambiguous else name
+        catalog[key] = dict(project_key=key, project_name=name, project_path=path, display_name=label,
+                            runs=0, total_tokens=0)
+    return dict(sorted(catalog.items(), key=lambda item: (item[1]["display_name"].casefold(), item[0])))
+
+
+def _resolve_project_filter(project: str | None, catalog: dict[str, dict[str, Any]]) -> str | None:
+    if project is None or project == UNKNOWN_PROJECT or os.path.isabs(project):
+        return project
+    bare = os.path.basename(project) == project
+    matches = [
+        key for key, row in catalog.items()
+        if project == row["display_name"] or (
+            bare and project in _project_aliases(row["project_name"], row["project_path"])
+        )
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous project name {project!r}; pass the full project path key.")
+    if not matches:
+        if not bare:
+            raise ValueError("Use the full project path key or a unique project name.")
+        raise ValueError(f"Unknown project name {project!r}; pass the full project path key.")
+    return matches[0]
+
+
+def _render_usage_stats(
+    data_dir: Path, period: str, normalized_filter: str | None, project_filter: str | None,
+    projects: dict[str, list[str | None]],
+    dated_records: Iterable[tuple[date | None, dict[str, Any]]],
+) -> dict[str, Any]:
     now_local = datetime.now().astimezone()
     today = now_local.date()
     heatmap_start = today - timedelta(weeks=12, days=today.weekday())
@@ -3457,13 +4143,27 @@ def collect_usage_stats(
         "30d": today - timedelta(days=29),
     }
     cutoff = cutoffs[period]
+    catalog = _project_catalog(projects)
+    project_filter = _resolve_project_filter(project_filter, catalog)
 
     today_records: list[dict[str, Any]] = []
     period_records: list[dict[str, Any]] = []
     model_groups: dict[str, list[dict[str, Any]]] = {}
+    project_groups: dict[str, list[dict[str, Any]]] = {}
     day_groups: dict[str, list[dict[str, Any]]] = {}
     heatmap_groups: dict[date, list[dict[str, Any]]] = {}
     for day, rec in dated_records:
+        key = rec["project_key"]
+        project = catalog[key]
+        counts = rec.get("bucket_counts")
+        if counts is None:
+            counts = rec.get("usage") or {}
+            project["runs"] += bool(rec.get("count_run", True))
+        else:
+            project["runs"] += counts["runs"]
+        project["total_tokens"] += counts.get("input_tokens", 0) + counts.get("output_tokens", 0)
+        if project_filter is not None and key != project_filter:
+            continue
         model = str(rec.get("model") or "unknown").strip()
         if normalized_filter is not None and model.lower() != normalized_filter.lower():
             continue
@@ -3475,6 +4175,7 @@ def collect_usage_stats(
             continue
         period_records.append(rec)
         model_groups.setdefault(model, []).append(rec)
+        project_groups.setdefault(key, []).append(rec)
         day_key = day.isoformat() if day is not None else "unknown"
         day_groups.setdefault(day_key, []).append(rec)
 
@@ -3483,6 +4184,12 @@ def collect_usage_stats(
         for model_name, recs in model_groups.items()
     ]
     by_model.sort(key=lambda item: (-int(item["total_tokens"]), -int(item["runs"]), str(item["model"])))
+
+    by_project = [
+        {**catalog[key], **_aggregate_usage_records(recs)}
+        for key, recs in project_groups.items()
+    ]
+    by_project.sort(key=lambda item: (-item["total_tokens"], -item["runs"], item["project_key"]))
 
     by_day = [
         {"date": day_str, **_aggregate_usage_records(recs)}
@@ -3522,10 +4229,13 @@ def collect_usage_stats(
     return {
         "period": period,
         "model_filter": normalized_filter,
+        "project_filter": project_filter,
         "data_dir": str(data_dir),
         "totals": _aggregate_usage_records(period_records),
         "today": _aggregate_usage_records(today_records),
         "by_model": by_model,
+        "by_project": by_project,
+        "projects": list(catalog.values()),
         "by_day": by_day,
         "heatmap": {
             "days": days,
@@ -3558,10 +4268,20 @@ def format_usage_report(stats: dict[str, Any]) -> str:
     today = stats.get("today") or {}
     period = stats.get("period", "all")
     model_filter = stats.get("model_filter")
+    project_filter = stats.get("project_filter")
+
+    def project_text(value: str) -> str:
+        return escape(" ".join(value.splitlines())).replace("|", "&#124;").replace("`", "&#96;")
 
     header = f"### Codex Usage ({period})"
     if model_filter:
         header += f" — model: `{model_filter}`"
+    if project_filter is not None:
+        label = next(
+            (row["display_name"] for row in stats.get("projects", ()) if row["project_key"] == project_filter),
+            "Unknown project" if project_filter == UNKNOWN_PROJECT else project_filter,
+        )
+        header += f" — project: {project_text(label)}"
 
     hit_str = (
         f"{totals['cache_hit_rate']}%"
@@ -3617,6 +4337,13 @@ def format_usage_report(stats: dict[str, Any]) -> str:
             f"- **Last 14 days** `{strip}` | {active_days}/{heatmap['total_days']} active days "
             f"| peak day {peak_summary}"
         )
+
+    by_project = stats.get("by_project") or []
+    if by_project and (project_filter is None or len(stats.get("projects", ())) > 1):
+        lines.extend(["", "**By Project**", "", "| Project | Runs | Total |", "| :--- | ---: | ---: |"])
+        for row in by_project:
+            tokens = row["total_tokens"] + row["unattributed_tokens"]
+            lines.append(f"| {project_text(row['display_name'])} | {row['runs']:,} | {_fmt_tok_compact(tokens)} |")
 
     by_model = stats.get("by_model") or []
     if by_model:
@@ -4132,6 +4859,7 @@ def _apply_github_archive_update(
             install_cmd.append("--skip-reload")
 
         env = os.environ.copy()
+        env["CODEX_WORKER_DATA_DIR"] = str(data_dir.resolve())
         env["CODEX_WORKER_INSTALL_REPO"] = target_repo
         env["CODEX_WORKER_INSTALL_BRANCH"] = target_branch
         env["CODEX_WORKER_INSTALL_SOURCE_DIR"] = ""
@@ -4258,6 +4986,7 @@ def apply_local_update(
     ]
     if skip_reload:
         install_cmd.append("--skip-reload")
+    install_env = {**os.environ, "CODEX_WORKER_DATA_DIR": str(data_dir.resolve())}
     inst_proc = subprocess.run(
         install_cmd,
         cwd=str(source_repo),
@@ -4266,6 +4995,7 @@ def apply_local_update(
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        env=install_env,
     )
     if inst_proc.returncode != 0:
         detail = (inst_proc.stderr or inst_proc.stdout).strip() or f"exit {inst_proc.returncode}"
@@ -4612,7 +5342,7 @@ def main() -> int:
 
     subparsers.add_parser("doctor", help="Check local Codex CLI, auth, config, and schema health.")
 
-    p_stats = subparsers.add_parser("stats", help="Show aggregated Codex model token usage statistics.")
+    p_stats = subparsers.add_parser("stats", help="Show aggregated Codex token usage by project and model.")
     p_stats.add_argument(
         "--period",
         choices=["all", "today", "7d", "30d"],
@@ -4620,6 +5350,7 @@ def main() -> int:
         help="Aggregation time window (default: all).",
     )
     p_stats.add_argument("--model", default=None, help="Filter stats to a specific model name.")
+    p_stats.add_argument("--project", help="Filter by project path key, unique project name, or 'unknown'.")
     p_stats.add_argument(
         "--data-dir",
         default=None,
@@ -4663,7 +5394,23 @@ def main() -> int:
         help="Skip refreshing the running Antigravity MCP server.",
     )
 
+    p_wait = subparsers.add_parser("wait", help="Wait for persisted workers without invoking Codex.")
+    p_wait.add_argument("--run-id", action="append", required=True, help="Run ID; repeat to wait on multiple workers.")
+    p_wait.add_argument("--mode", choices=("any", "all"), default="any")
+    p_wait.add_argument("--timeout", type=_positive_seconds, default=900.0, help="Wait budget in seconds (default: 900).")
+    p_wait.add_argument("--poll-interval", type=_positive_seconds, default=1.0, help="Poll interval in seconds (default: 1).")
+    p_wait.add_argument("--data-dir", help="Override the shared data directory containing runs/.")
+
     args = parser.parse_args()
+    if args.subcommand == "wait":
+        try:
+            run_ids = validate_run_ids(args.run_id)
+            data_dir = Path(args.data_dir).expanduser() if args.data_dir else get_shared_runs_dir().parent
+            result, exit_code = wait_for_runs(data_dir, run_ids, args.mode, args.timeout, args.poll_interval)
+        except ValueError as exc:
+            result, exit_code = {"ok": False, "error": str(exc)}, 2
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return exit_code
     if args.subcommand == "doctor":
         return run_doctor()
     if args.subcommand == "stats":
@@ -4672,11 +5419,18 @@ def main() -> int:
             if args.data_dir
             else get_shared_runs_dir().parent
         )
+        try:
+            project = _normalize_project_filter(args.project)
+        except ValueError as exc:
+            p_stats.error(str(exc))
         if args.repair:
             print(json.dumps(repair_usage(data_dir), ensure_ascii=False), file=sys.stderr)
         if args.repair or args.snapshot or args.rebuild_snapshot:
             refresh_usage_snapshot(data_dir, rebuild=args.repair or args.rebuild_snapshot)
-        stats = collect_usage_stats(data_dir, period=args.period, model_filter=args.model)
+        try:
+            stats = collect_usage_stats(data_dir, period=args.period, model_filter=args.model, project_filter=project)
+        except ValueError as exc:
+            p_stats.error(str(exc))
         if args.table:
             print(format_usage_report(stats))
         else:
