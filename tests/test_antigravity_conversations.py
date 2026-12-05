@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "plugin" / "codex-in-anti" / "server"))
+sys.path.insert(0, str(ROOT / "plugin" / "agy-codex-worker" / "server"))
 
 import install
 import mcp_server
@@ -28,7 +28,7 @@ class TranscriptTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.brain = self.root / "brain"
         self.brain.mkdir()
-        self.data_dir = self.root / "plugin_data" / "codex-in-anti"
+        self.data_dir = self.root / "plugin_data" / "agy-codex-worker"
         self.cwd = self.root / "workspace with spaces"
         self.cwd.mkdir()
         env = patch.dict(os.environ, {
@@ -85,9 +85,10 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(self.title("english"), "Fix titles")
 
     def test_leading_attached_context_is_skipped_when_prompt_remains(self):
-        pill = "Attached context: @[MCP App: Codex Worker]"
+        pill = "Attached context: @[MCP App: agy-codex-worker]"
+        legacy_pill = "Attached context: @[MCP App: Codex Worker]"
         cases = [
-            (f"\n{pill}\n\n  {pill}\n\n参考该意见进行论文修改", "参考该意见进行论文修改"),
+            (f"\n{pill}\n\n  {legacy_pill}\n\n参考该意见进行论文修改", "参考该意见进行论文修改"),
             (f"\n{pill}\n", pill),
             ("Prompt\nAttached context: keep this", "Prompt Attached context: keep this"),
         ]

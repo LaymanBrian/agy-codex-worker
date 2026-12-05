@@ -7,7 +7,7 @@ from argparse import Namespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "plugin" / "codex-in-anti" / "server"))
+sys.path.insert(0, str(ROOT / "plugin" / "agy-codex-worker" / "server"))
 
 import codex_run
 

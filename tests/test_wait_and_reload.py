@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "plugin" / "codex-in-anti" / "server"))
+sys.path.insert(0, str(ROOT / "plugin" / "agy-codex-worker" / "server"))
 
 import install
 import mcp_server
@@ -27,6 +28,9 @@ class RunFilesTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.data = Path(temp.name)
+        home = patch.object(Path, "home", return_value=self.data / "home")
+        home.start()
+        self.addCleanup(home.stop)
 
     def write_run(self, run_id, status="running", *, files=("summary.json", "state.json"), data_dir=None, **fields):
         directory = (data_dir or self.data) / "runs" / run_id
@@ -500,7 +504,7 @@ class ReloadGuardTests(RunFilesTest):
 
     def test_installer_checks_configured_data_dir_and_honors_explicit_override(self):
         plugins = self.data / "plugins"
-        plugin_dir = plugins / "codex-in-anti"
+        plugin_dir = plugins / "agy-codex-worker"
         plugin_dir.mkdir(parents=True)
         config = plugin_dir / "mcp_config.json"
         runtime = self.data / "configured data"
@@ -532,11 +536,11 @@ class ReloadGuardTests(RunFilesTest):
         manifest = plugin / "plugin.json"
         for configured, expected in (
             ("${PLUGIN_DATA}/custom", self.data / "host-data" / "custom"),
-            ("~/custom", Path.home() / "custom"),
+            ("~/custom", Path("~/custom").expanduser()),
         ):
             with self.subTest(config=configured):
                 manifest.write_text(json.dumps({
-                    "mcpServers": {"codex-in-anti_codex_worker": {"args": ["--data-dir", configured]}},
+                    "mcpServers": {"agy-codex-worker_codex_worker": {"args": ["--data-dir", configured]}},
                 }), encoding="utf-8")
                 with patch.dict(os.environ, {"PLUGIN_DATA": str(self.data / "host-data")}):
                     value = install._configured_data_dir(plugin)
@@ -646,6 +650,560 @@ class ReloadGuardTests(RunFilesTest):
             discover.assert_called_once()
             opener.return_value.open.assert_called_once()
             self.assertFalse(manager._reload_pending)
+
+
+class LegacyMigrationTests(RunFilesTest):
+    def setUp(self):
+        super().setUp()
+        self.plugins = self.data / "plugins"
+        self.legacy = self.plugins / "codex-in-anti"
+        self.current = self.plugins / "agy-codex-worker"
+        self.source = worker.get_default_plugin_data_dir("codex-in-anti")
+        self.target = worker.get_default_plugin_data_dir()
+        self.argv = [
+            "install.py", "--plugin-only", "--skip-doctor", "--plugins-dir", str(self.plugins),
+            "--codex-home", str(self.data / "codex"),
+        ]
+        environment = patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "test"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("CODEX_WORKER_DATA_DIR", "PLUGIN_DATA", "CODEX_BIN"):
+            os.environ.pop(name, None)
+
+    def legacy_plugin(self, *, repo=None, data_dir="${PLUGIN_DATA}", env=None, command="python3"):
+        (self.legacy / "server").mkdir(parents=True)
+        for name in ("mcp_server.py", "codex_run.py"):
+            (self.legacy / "server" / name).touch()
+        args = ["${PLUGIN_ROOT}/server/mcp_server.py"]
+        if data_dir is not None:
+            args.extend(("--data-dir", data_dir))
+        (self.legacy / "plugin.json").write_text('{"name":"codex-in-anti"}', encoding="utf-8")
+        (self.legacy / "mcp_config.json").write_text(json.dumps({
+            "mcpServers": {"codex_worker": {
+                "command": command, "args": args,
+                "env": env or {},
+            }},
+        }), encoding="utf-8")
+        if repo is not None:
+            (self.legacy / "install_meta.json").write_text(json.dumps({"repo": repo}), encoding="utf-8")
+
+    def install(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(sys, "argv", [*self.argv, *extra]),
+            patch.object(install, "detect_codex_bin", return_value=None),
+            patch.object(install, "refresh_antigravity_mcp") as refresh,
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = install.main()
+        return code, out.getvalue() + err.getvalue(), refresh
+
+    def tree(self, root):
+        return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    def ledger(self, root):
+        return [json.loads(line) for line in (root / "usage_ledger.jsonl").read_text().splitlines()]
+
+    def test_legacy_install_preserves_original_and_relocates_run_paths(self):
+        self.legacy_plugin(repo="LaymanBrian/codex-worker")
+        run_path = self.source / "runs" / "legacy"
+        outside = self.source.with_name("codex-in-anti-other") / "codex.log"
+        self.write_run("legacy", "done", data_dir=self.source, log_file=str(run_path / "codex.log"),
+                       result={"output_file": str(run_path / "output.json"), "elsewhere": str(outside)})
+        (run_path / "codex.log").write_text("worker log")
+        archived = {"run_id": "pruned", "source": "mcp", "model": "test", "status": "done",
+                    "usage_repaired": True, "tokens_used": 27}
+        self.assertTrue(worker.append_usage_ledger(self.source, archived))
+        self.assertTrue(worker.refresh_usage_snapshot(self.source, rebuild=True))
+        self.assertTrue(worker.append_usage_ledger(self.source, archived))
+        for name in ("sessions.json", "update_check.json", "usage_ledger.jsonl.bak", "install_meta.json"):
+            (self.source / name).write_text(name)
+        for name in (".usage_snapshot.lock", ".usage_ledger.lock", "legacy.lock"):
+            (self.source / name).write_bytes(b"source lock")
+        self.target.mkdir()
+        (self.target / "usage_snapshot.json").write_bytes((self.source / "usage_snapshot.json").read_bytes())
+        before = self.tree(self.source)
+
+        code, output, refresh = self.install()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(set(self.plugins.iterdir()), {self.current})
+        refresh.assert_called_once_with()
+        plugin = json.loads((self.current / "plugin.json").read_bytes())
+        self.assertEqual((plugin["name"], plugin["displayName"]), (worker.PLUGIN_NAME, worker.PLUGIN_NAME))
+        self.assertEqual(install._configured_data_dir(self.current), "${PLUGIN_DATA}")
+        self.assertEqual(worker.get_shared_runs_dir(), self.target / "runs")
+
+        run = self.target / "runs" / "legacy"
+        for name in ("state.json", "summary.json"):
+            state = json.loads((run / name).read_bytes())
+            self.assertEqual(state["log_file"], str(run / "codex.log"))
+            self.assertEqual(state["result"]["output_file"], str(run / "output.json"))
+            self.assertEqual(state["result"]["elsewhere"], str(outside))
+        self.assertEqual((run / "codex.log").read_text(), "worker log")
+        self.assertEqual(self.ledger(self.target), [archived])
+        for name in ("sessions.json", "update_check.json", "usage_ledger.jsonl.bak", "install_meta.json"):
+            self.assertEqual((self.target / name).read_text(), name)
+        self.assertEqual(worker._ledger_append_stamp(self.target)["fingerprint"],
+                         worker._fingerprint(self.target / "usage_ledger.jsonl"))
+        for name in (".usage_snapshot.lock", ".usage_ledger.lock", "legacy.lock"):
+            filename = self.target / name
+            self.assertTrue(not filename.exists() or filename.read_bytes() != b"source lock")
+        self.assertFalse((self.target / "usage_snapshot.json").exists())
+        self.assertTrue(worker.refresh_usage_snapshot(self.target, rebuild=True))
+        self.assertEqual(worker.load_usage_snapshot(self.target)["data_dir"], str(self.target.resolve()))
+        self.assertEqual(self.tree(self.source), before)
+
+    def test_existing_destination_wins_run_conflicts_and_ledger_respects_repairs(self):
+        self.legacy_plugin()
+        for root, note in ((self.source, "old"), (self.target, "new")):
+            self.write_run("collision", "done", data_dir=root, note=note)
+            self.assertTrue(worker.append_usage_ledger(root, {
+                "run_id": "collision", "status": "done", "tokens_used": 3 if note == "old" else 8,
+            }))
+            (root / "sessions.json").write_text(note)
+        self.write_run("only-old", "done", data_dir=self.source)
+        self.write_run("only-new", "done", data_dir=self.target)
+        for root, repaired, count in ((self.source, True, 27), (self.target, False, 2)):
+            self.assertTrue(worker.append_usage_ledger(root, {
+                "run_id": "pruned", "status": "done", "tokens_used": count, "usage_repaired": repaired,
+            }))
+        self.assertTrue(worker.append_usage_ledger(self.target, {"run_id": "new-only", "tokens_used": 10}))
+        before = self.tree(self.source)
+        for _ in range(2):
+            code, output, _ = self.install()
+            self.assertEqual(code, 0, output)
+            runs = self.target / "runs"
+            self.assertEqual({p.name for p in runs.iterdir()}, {"collision", "only-old", "only-new"})
+            self.assertEqual(json.loads((runs / "collision/state.json").read_text())["note"], "new")
+            rows = self.ledger(self.target)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual({row["run_id"]: row["tokens_used"] for row in rows},
+                             {"collision": 8, "pruned": 27, "new-only": 10})
+            self.assertEqual((self.target / "sessions.json").read_text(), "new")
+            self.assertEqual(self.tree(self.source), before)
+        shutil.rmtree(self.target / "runs" / "only-old")
+        self.assertEqual(self.install()[0], 0)
+        self.assertFalse((self.target / "runs" / "only-old").exists(), "retained backup must not resurrect pruned runs")
+
+    def test_active_or_unresolved_in_any_candidate_root_blocks_all_writes(self):
+        custom, override, env = (self.data / name for name in ("custom", "override", "env"))
+        self.legacy_plugin(data_dir=str(custom))
+        self.current.mkdir()
+        (self.current / "sentinel").write_text("existing plugin")
+        os.environ["CODEX_WORKER_DATA_DIR"] = str(env)
+        roots = (self.source, self.target, custom, override, env)
+        for active_root in roots:
+            with self.subTest(active_root=active_root):
+                run = self.write_run("active", data_dir=active_root, source="cli",
+                                     wrapper_pid=os.getpid(), pid=0)
+                if active_root == override:
+                    (run / "state.json").write_text("{")
+                paths = (self.plugins, *roots)
+                before = [self.tree(path) for path in paths]
+                code, output, refresh = self.install("--data-dir", str(override), "--skip-reload")
+                self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED)
+                self.assertIn(str(active_root.resolve()), output)
+                self.assertIn("active or unresolved runs", output)
+                self.assertEqual([self.tree(path) for path in paths], before)
+                self.assertFalse((self.data / "codex").exists())
+                refresh.assert_not_called()
+                shutil.rmtree(run)
+
+    def test_late_start_aborts_before_publishing_staged_plugin(self):
+        self.legacy_plugin()
+        original = install.install_plugin
+
+        def stage_and_start(*args, **kwargs):
+            module = original(*args, **kwargs)
+            self.write_run("late", data_dir=self.source)
+            return module
+
+        with patch.object(install, "install_plugin", side_effect=stage_and_start):
+            code, output, refresh = self.install()
+        self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED)
+        self.assertIn("late", output)
+        self.assertTrue(self.legacy.is_dir())
+        self.assertFalse(self.current.exists())
+        refresh.assert_not_called()
+
+    def test_run_starting_during_copy_never_publishes_staged_data(self):
+        self.legacy_plugin()
+        historical = self.write_run("historical", "done", data_dir=self.source).resolve()
+        historical_row = {"run_id": "historical", "status": "done", "tokens_used": 27}
+        self.assertTrue(worker.append_usage_ledger(self.source, historical_row))
+        self.write_run("existing", "done", data_dir=self.target)
+        self.assertTrue(worker.append_usage_ledger(self.target, {"run_id": "existing", "status": "done"}))
+        (self.target / "usage_snapshot.json").write_bytes(b"original snapshot")
+        copytree = shutil.copytree
+
+        for root in (self.source, self.target):
+            with self.subTest(late_root=root):
+                after_worker_start = None
+
+                def copy_then_start(src, dest, *args, **kwargs):
+                    nonlocal after_worker_start
+                    result = copytree(src, dest, *args, **kwargs)
+                    if src == historical:
+                        self.write_run("new-active", data_dir=root)
+                        after_worker_start = self.tree(self.target)
+                    return result
+
+                with patch.object(install.shutil, "copytree", side_effect=copy_then_start):
+                    code, output, refresh = self.install()
+                self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED, output)
+                self.assertIn("new-active", output)
+                self.assertEqual(self.tree(self.target), after_worker_start)
+                self.assertFalse((self.target / "runs" / "historical").exists())
+                self.assertFalse(list(self.data.rglob(".agy-data-*")))
+                self.assertTrue(self.legacy.is_dir())
+                self.assertFalse(self.current.exists())
+                refresh.assert_not_called()
+                shutil.rmtree(root / "runs" / "new-active")
+
+        self.write_run("historical", "done", data_dir=self.source, handoff="updated before retry")
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        run = json.loads((self.target / "runs/historical/summary.json").read_bytes())
+        self.assertEqual(run["handoff"], "updated before retry")
+        self.assertIn(historical_row, self.ledger(self.target))
+
+    def test_final_guard_failure_leaves_even_an_absent_destination_untouched(self):
+        self.legacy_plugin()
+        self.write_run("historical", "done", data_dir=self.source)
+        error = install.CutoverDeferred("could not verify run state before publication")
+        with patch.object(install, "_check_cutover_runs", side_effect=[None, None, error]):
+            code, output, refresh = self.install()
+        self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED, output)
+        self.assertIn(str(error), output)
+        self.assertTrue(self.legacy.is_dir())
+        self.assertFalse(self.current.exists())
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.data.rglob(".agy-data-*")))
+        refresh.assert_not_called()
+
+    def test_terminal_ledger_append_during_staging_is_not_overwritten(self):
+        self.legacy_plugin()
+        self.write_run("historical", "done", data_dir=self.source)
+        self.assertTrue(worker.append_usage_ledger(self.source, {"run_id": "historical", "status": "done"}))
+        first = {"run_id": "existing", "status": "done"}
+        late = {"run_id": "newly-archived", "status": "done"}
+        self.assertTrue(worker.append_usage_ledger(self.target, first))
+        stage = install._stage_legacy_data
+
+        def stage_then_append(*args, **kwargs):
+            result = stage(*args, **kwargs)
+            self.assertTrue(worker.append_usage_ledger(self.target, late))
+            return result
+
+        with patch.object(install, "_stage_legacy_data", side_effect=stage_then_append):
+            code, output, refresh = self.install()
+        self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED, output)
+        self.assertIn("Usage history changed while staging", output)
+        self.assertEqual(self.ledger(self.target), [first, late])
+        self.assertFalse((self.target / "runs").exists())
+        self.assertTrue(self.legacy.is_dir())
+        self.assertFalse(list(self.data.rglob(".agy-data-*")))
+        refresh.assert_not_called()
+
+    def test_retirement_failure_restores_existing_plugin_and_leaves_backup_data(self):
+        self.legacy_plugin()
+        self.current.mkdir()
+        (self.current / "sentinel").write_text("previous installation")
+        self.write_run("legacy", "done", data_dir=self.source)
+        self.assertTrue(worker.append_usage_ledger(self.source, {"run_id": "legacy", "status": "done"}))
+        self.write_run("existing", "done", data_dir=self.target)
+        self.assertTrue(worker.append_usage_ledger(self.target, {"run_id": "existing", "status": "done"}))
+        (self.target / "usage_snapshot.json").write_bytes(b"previous snapshot")
+        before = self.tree(self.plugins), self.tree(self.source), self.tree(self.target)
+        rename = Path.rename
+
+        def fail_on_legacy(path, target):
+            if path == self.legacy:
+                raise PermissionError("legacy plugin still open")
+            return rename(path, target)
+
+        with patch.object(Path, "rename", fail_on_legacy):
+            code, output, refresh = self.install()
+        self.assertNotEqual(code, 0)
+        self.assertIn("legacy plugin still open", output)
+        self.assertEqual((self.tree(self.plugins), self.tree(self.source), self.tree(self.target)), before)
+        refresh.assert_not_called()
+        self.assertEqual(self.install()[0], 0)
+        self.assertFalse(self.legacy.exists())
+        self.assertTrue((self.target / "runs/legacy/state.json").is_file())
+
+    def test_default_data_can_migrate_without_legacy_plugin_files(self):
+        self.write_run("orphan-history", "done", data_dir=self.source)
+        before = self.tree(self.source)
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        self.assertTrue((self.target / "runs/orphan-history/summary.json").is_file())
+        self.assertEqual(self.tree(self.source), before)
+
+    def test_unrelated_legacy_directory_and_data_are_left_alone(self):
+        self.legacy_plugin(repo="Somebody/codex-in-anti")
+        self.write_run("other-plugin", data_dir=self.source)
+        before = self.tree(self.legacy), self.tree(self.source)
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        self.assertIn("Leaving unrelated or unrecognized plugin", output)
+        self.assertTrue(self.current.is_dir())
+        self.assertEqual((self.tree(self.legacy), self.tree(self.source)), before)
+        self.assertFalse(self.target.exists())
+
+    def test_ambiguous_legacy_identity_never_retires_plugin(self):
+        self.write_run("legacy", "done", data_dir=self.source)
+        for missing, repo in (
+            (("mcp_config.json",), "LaymanBrian/codex-worker"),
+            (("server/mcp_server.py",), "LaymanBrian/codex-worker"),
+            (("plugin.json",), "LaymanBrian/codex-worker"),
+            (("server/codex_run.py",), None),
+        ):
+            with self.subTest(missing=missing):
+                self.legacy_plugin(repo=repo)
+                for path in missing:
+                    (self.legacy / path).unlink()
+                before = self.tree(self.legacy), self.tree(self.source)
+                code, output, _ = self.install()
+                self.assertEqual(code, 0, output)
+                self.assertIn("Leaving unrelated or unrecognized plugin", output)
+                self.assertEqual((self.tree(self.legacy), self.tree(self.source)), before)
+                self.assertFalse(self.target.exists())
+                shutil.rmtree(self.legacy)
+
+    def test_configured_data_env_is_checked_for_legacy_and_current_and_preserved(self):
+        legacy_root, current_root = (self.data / name for name in ("legacy env", "current env"))
+        self.legacy_plugin(data_dir=None, env={"CODEX_WORKER_DATA_DIR": str(legacy_root)})
+        self.current.mkdir()
+        config = self.current / "mcp_config.json"
+        config.write_text(json.dumps({"mcpServers": {"codex_worker": {
+            "args": ["${PLUGIN_ROOT}/server/mcp_server.py", "--data-dir", "${PLUGIN_DATA}"],
+            "env": {"CODEX_WORKER_DATA_DIR": str(current_root)},
+        }}}), encoding="utf-8")
+        for root in (legacy_root, current_root):
+            with self.subTest(root=root):
+                active = self.write_run("env-active", data_dir=root)
+                before = self.tree(self.plugins)
+                code, output, refresh = self.install()
+                self.assertEqual(code, worker.LEGACY_CUTOVER_DEFERRED, output)
+                self.assertIn(str(root), output)
+                self.assertEqual(self.tree(self.plugins), before)
+                refresh.assert_not_called()
+                shutil.rmtree(active)
+        shutil.rmtree(self.current)
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        server = json.loads(config.read_bytes())["mcpServers"]["codex_worker"]
+        self.assertEqual(server["env"]["CODEX_WORKER_DATA_DIR"], str(legacy_root))
+        self.assertEqual(server["args"][-2:], ["--data-dir", str(legacy_root)])
+
+    def test_in_place_reload_checks_custom_config_env_even_with_default_argument(self):
+        custom = self.data / "current env only"
+        self.current.mkdir(parents=True)
+        config = self.current / "mcp_config.json"
+        config.write_text(json.dumps({"mcpServers": {"codex_worker": {
+            "args": ["${PLUGIN_ROOT}/server/mcp_server.py", "--data-dir", "${PLUGIN_DATA}"],
+            "env": {"CODEX_WORKER_DATA_DIR": str(custom)},
+        }}}), encoding="utf-8")
+        self.write_run("env-active", data_dir=custom)
+        code, output, refresh = self.install()
+        self.assertEqual(code, 0, output)
+        self.assertIn("active or unresolved runs: env-active", output)
+        refresh.assert_not_called()
+        server = json.loads(config.read_bytes())["mcpServers"]["codex_worker"]
+        self.assertEqual(server["env"]["CODEX_WORKER_DATA_DIR"], str(custom))
+        self.assertEqual(server["args"][-2:], ["--data-dir", "${PLUGIN_DATA}"])
+
+    def test_inherited_env_inside_retired_plugin_is_relocated_separately_from_args(self):
+        explicit = self.data / "explicit data"
+        old_env = self.legacy / "env data"
+        env = "CODEX_WORKER_DATA_DIR"
+        self.legacy_plugin(data_dir=str(explicit), env={env: str(old_env)})
+        self.write_run("old-env", "done", data_dir=old_env, output_file=str(old_env / "artifact"))
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        new_env = self.current / old_env.name
+        server = json.loads((self.current / "mcp_config.json").read_bytes())["mcpServers"]["codex_worker"]
+        self.assertEqual(server["args"][-2:], ["--data-dir", str(explicit)])
+        self.assertEqual(server["env"][env], str(new_env))
+        state = json.loads((new_env / "runs/old-env/state.json").read_bytes())
+        self.assertEqual(state["output_file"], str(new_env / "artifact"))
+
+    def test_external_custom_config_and_pins_survive_migration(self):
+        custom = self.data / "custom data"
+        interpreter = self.data / "pinned Python"
+        codex = self.data / "pinned Codex"
+        interpreter.touch()
+        codex.touch()
+        self.legacy_plugin(data_dir=str(custom), command=str(interpreter),
+                           env={"CODEX_BIN": str(codex), "CODEX_WORKER_NODE_EXE": "node-pin",
+                                "CODEX_WAIT_MAX_TIMEOUT": "230"})
+        self.write_run("custom-history", "done", data_dir=custom)
+        before = self.tree(custom)
+        code, output, _ = self.install()
+        self.assertEqual(code, 0, output)
+        server = json.loads((self.current / "mcp_config.json").read_bytes())["mcpServers"]["codex_worker"]
+        self.assertEqual(server["command"], str(interpreter))
+        self.assertEqual(server["args"][-1], str(custom))
+        self.assertEqual({k: server["env"][k] for k in ("CODEX_BIN", "CODEX_WORKER_NODE_EXE", "CODEX_WAIT_MAX_TIMEOUT")},
+                         {"CODEX_BIN": str(codex), "CODEX_WORKER_NODE_EXE": "node-pin", "CODEX_WAIT_MAX_TIMEOUT": "230"})
+        self.assertEqual(self.tree(custom), before)
+
+    def test_scoped_custom_data_remains_within_equivalent_new_root(self):
+        for variable, original, renamed in (
+            ("${PLUGIN_DATA}", self.source, self.target),
+            ("${PLUGIN_ROOT}", self.legacy, self.current),
+        ):
+            with self.subTest(variable=variable):
+                self.legacy_plugin(data_dir=f"{variable}/My Data")
+                source, target = original / "My Data", renamed / "My Data"
+                self.write_run("custom-history", "done", data_dir=source, output_file=str(source / "artifact"))
+                before = self.tree(self.source)
+                code, output, _ = self.install()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(install._configured_data_dir(self.current), f"{variable}/My Data")
+                state = json.loads((target / "runs/custom-history/state.json").read_bytes())
+                self.assertEqual(state["output_file"], str(target / "artifact"))
+                self.assertEqual(self.tree(self.source), before)
+                shutil.rmtree(self.current)
+
+    def test_force_bypasses_legacy_guard_but_skip_still_controls_refresh(self):
+        self.legacy_plugin()
+        self.write_run("active", data_dir=self.source)
+        code, output, refresh = self.install("--force-reload", "--skip-reload")
+        self.assertEqual(code, 0, output)
+        self.assertTrue((self.source / "runs/active/state.json").is_file())
+        self.assertTrue(self.current.is_dir())
+        refresh.assert_not_called()
+        self.assertIn("codex-in-anti was retired and agy-codex-worker was installed", output)
+        self.assertIn("codex-in-anti_codex_worker from the old updater is expected", output)
+        self.assertIn("Plugins Manager", output)
+
+
+class RenamedUpdateTests(RunFilesTest):
+    def test_infer_install_args_preserves_paths_scope_and_reload_flags(self):
+        skills = self.data / "My Skills"
+        plugins = self.data / "My Plugins"
+        runtime = self.data / "My Data"
+        for name in ("codex-in-anti", "agy-codex-worker"):
+            with self.subTest(name=name):
+                self.assertEqual(worker._infer_install_args(
+                    {"skills_dir": str(skills)}, plugins / name, data_dir=runtime,
+                    skip_reload=True, force_reload=True,
+                ), ["--plugins-dir", str(plugins), "--skills-dir", str(skills),
+                    "--data-dir", str(runtime.resolve()), "--skip-reload", "--force-reload"])
+        self.assertEqual(worker._infer_install_args({"plugins_dir": str(plugins), "skills_dir": None}, None),
+                         ["--plugins-dir", str(plugins), "--plugin-only"])
+        self.assertEqual(worker._infer_install_args({"plugins_dir": None}, skills / "codex-worker"),
+                         ["--skills-dir", str(skills), "--skill-only"])
+
+    def test_update_checks_canonical_repository_for_our_legacy_metadata(self):
+        meta = {"repo": "LaymanBrian/codex-worker", "commit": "b" * 40, "branch": "main"}
+        latest = {"remote_commit": "a" * 40, "remote_short_commit": "a" * 7}
+        with (
+            patch.dict(os.environ, {"CODEX_WORKER_UPDATE_REPO": "", "CODEX_WORKER_UPDATE_BRANCH": ""}),
+            patch.object(worker, "load_install_meta", return_value=meta),
+            patch.object(worker, "_fetch_github_latest_commit", return_value=latest) as fetch,
+        ):
+            info = worker.check_github_update(self.data, force=True)
+        self.assertTrue(info["update_available"])
+        self.assertEqual(info["repo"], "LaymanBrian/agy-codex-worker")
+        fetch.assert_called_once_with(info["repo"], "main", meta["commit"])
+
+    def test_git_and_archive_update_forward_paths_and_report_deferred_child(self):
+        runtime = self.data / "worker data"
+        archive_root = self.data / "release"
+        base = self.data / "plugins" / "codex-in-anti"
+        repo = "LaymanBrian/agy-codex-worker"
+        command = ["--skip-doctor", "--plugins-dir", str(base.parent), "--plugin-only",
+                   "--data-dir", str(runtime.resolve()), "--skip-reload", "--force-reload"]
+        rejected = subprocess.CompletedProcess([], worker.LEGACY_CUTOVER_DEFERRED, "", "legacy workers active")
+        accepted = subprocess.CompletedProcess([], 0, "", "")
+        meta = {"repo": "LaymanBrian/codex-worker", "skills_dir": None}
+        with (
+            patch.dict(os.environ, {"CODEX_WORKER_UPDATE_REPO": "", "CODEX_WORKER_UPDATE_BRANCH": ""}),
+            patch.object(worker, "load_install_meta", return_value=meta),
+            patch.object(worker, "_fetch_github_latest_commit", return_value={"remote_commit": "a" * 40}),
+            patch.object(worker, "_download_github_archive") as download,
+            patch.object(worker, "_safe_extract_tar_gz", return_value=(archive_root, None)),
+            patch.object(worker.subprocess, "run", return_value=rejected) as run,
+        ):
+            result = worker.apply_local_update(runtime, install_base_dir=base, skip_reload=True, force_reload=True)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["reload_deferred"])
+        self.assertIn("legacy workers active", result["error"])
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args[0], repo)
+        self.assertEqual(run.call_args.args[0][1:], [str(archive_root / "install.py"), *command])
+        self.assertEqual(run.call_args.kwargs["env"]["CODEX_WORKER_DATA_DIR"], str(runtime.resolve()))
+
+        source = self.data / "checkout"
+        base = base.with_name("agy-codex-worker")
+        meta = {**meta, "source_repo_dir": str(source), "repo": repo}
+        with (
+            patch.object(worker, "load_install_meta", return_value=meta),
+            patch.object(worker, "_can_auto_update_repo", return_value=True),
+            patch.object(worker, "run_git", side_effect=[
+                accepted, subprocess.CompletedProcess([], 0, "old", ""),
+                subprocess.CompletedProcess([], 0, "new", ""), subprocess.CompletedProcess([], 0, "new", ""),
+            ]),
+            patch.object(worker.subprocess, "run", return_value=accepted) as run,
+        ):
+            result = worker.apply_local_update(runtime, install_base_dir=base, skip_reload=True, force_reload=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["updated"])
+        self.assertEqual(run.call_args_list[0].args[0], ["git", "-C", str(source), "pull", "--ff-only", "origin", "main"])
+        self.assertEqual(run.call_args.args[0][1:], [str(source / "install.py"), *command])
+
+    def test_mcp_update_blocks_legacy_admission_and_refreshes_only_new_name(self):
+        manager = mcp_server.RunManager(self.data)
+        self.addCleanup(manager.shutdown)
+        base = self.data / "plugins" / "codex-in-anti"
+
+        def update(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, "reload is pending"):
+                manager.start_run({"cwd": str(self.data), "prompt": "No concurrent legacy admission"})
+            return {"ok": True}
+
+        with (
+            patch.object(mcp_server, "PLUGIN_ROOT", base),
+            patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "test"}),
+            patch.object(worker, "apply_local_update", side_effect=update) as installer,
+            patch.object(mcp_server.threading, "Timer") as timer,
+            patch.object(mcp_server.urllib.request, "build_opener") as opener,
+        ):
+            self.write_run("active")
+            blocked = manager.apply_update()
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["active_run_ids"], ["active"])
+            installer.assert_not_called()
+            self.write_run("active", "done")
+            self.assertTrue(manager.apply_update()["auto_reloading"])
+            installer.assert_called_once_with(self.data.resolve(), install_base_dir=base,
+                                              skip_reload=True, force_reload=False)
+            timer.call_args.args[1]()
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(json.loads(request.data), {"serverName": "agy-codex-worker_codex_worker"})
+        self.assertFalse(manager._reload_pending)
+
+    def test_mcp_public_tool_names_and_new_resource_registration(self):
+        manager = mcp_server.RunManager(self.data)
+        self.addCleanup(manager.shutdown)
+        server = mcp_server.McpServer(manager)
+        listed = server.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"]
+        tools = {tool["name"]: tool for tool in listed}
+        self.assertTrue({"start_codex_task", "wait_codex_task", "open_codex_panel", "get_codex_usage",
+                         "check_codex_update", "apply_codex_update"} <= tools.keys())
+        uri = "ui://agy-codex-worker/app.html"
+        for name in ("start_codex_task", "open_codex_panel"):
+            self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], uri)
+        self.assertEqual(tools["open_codex_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"], [
+            {"type": "aux_pane", "title": "agy-codex-worker"}, {"type": "global", "title": "agy-codex-worker"},
+        ])
+        resources = server.handle_request({"id": 3, "method": "resources/list"})["result"]["resources"]
+        self.assertEqual([resource["uri"] for resource in resources], [uri])
+        read = server.handle_request({"id": 2, "method": "resources/read", "params": {"uri": uri}})
+        self.assertIn("<title>agy-codex-worker</title>", read["result"]["contents"][0]["text"])
 
 
 if __name__ == "__main__":

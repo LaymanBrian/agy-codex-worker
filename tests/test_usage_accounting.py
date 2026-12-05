@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "plugin" / "codex-in-anti" / "server"))
+sys.path.insert(0, str(ROOT / "plugin" / "agy-codex-worker" / "server"))
 
 import mcp_server
 
@@ -537,7 +537,7 @@ class UsageTests(unittest.TestCase):
     def test_panel_bridge_and_bootstrap(self):
         result = subprocess.run(
             ["node", str(ROOT / "tests" / "panel_bridge.cjs"),
-             str(ROOT / "plugin" / "codex-in-anti" / "assets" / "app.html")],
+             str(ROOT / "plugin" / "agy-codex-worker" / "assets" / "app.html")],
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -549,7 +549,7 @@ class UsageTests(unittest.TestCase):
         self.assertTotals(stats["totals"], 0, 1)
         self.assertEqual(stats["totals"]["unattributed_tokens"], 500)
         self.assertEqual(stats["heatmap"]["max_tokens"], 500)
-        html = (ROOT / "plugin" / "codex-in-anti" / "assets" / "app.html").read_text(encoding="utf-8")
+        html = (ROOT / "plugin" / "agy-codex-worker" / "assets" / "app.html").read_text(encoding="utf-8")
         module = html.split('<script type="module">', 1)[1].split("</script>", 1)[0]
         result = subprocess.run(
             ["node", "--input-type=module", "--check"], input=module, capture_output=True, text=True,
@@ -567,7 +567,7 @@ const usagePeriod = "today", usageLoading = false, usageError = false, selectedH
 const usageProject = null, usageProjects = usageStats.projects;
 const ie = String, fmtTok = String, be = {{}};
 assert.equal(displayedUsage(usageStats.totals), 500);
-assert.match(renderUsagePanel(), /周期总计含旧版未细分用量 500 tok/);
+assert.match(renderUsageContent(), /周期总计含旧版未细分用量 500 tok/);
 assert.match(renderHeatmap(usageStats.heatmap), /500 tok/);
 const legacy = {{kind:"error", message:"Reconnecting... 1/5"}};
 const reconnect = {{kind:"reconnect", message:"Reconnecting... 2/5"}};
@@ -582,7 +582,7 @@ assert.match(Py(failure, 0, "."), /log-error/);
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the panel JavaScript checks")
     def test_panel_usage_snapshot_paints_first_and_guards_overlapping_syncs(self):
-        html = (ROOT / "plugin" / "codex-in-anti" / "assets" / "app.html").read_text(encoding="utf-8")
+        html = (ROOT / "plugin" / "agy-codex-worker" / "assets" / "app.html").read_text(encoding="utf-8")
         fetch = html[html.index("let usageStats ="):html.index("async function fetchUpdateInfo(")]
         render = html[html.index("function displayedUsage("):html.index("function Zn(")]
         test = """
@@ -604,7 +604,8 @@ function nextFrame() {
   frames.delete(id);
   callback();
 }
-const Ee = () => renders.push(renderUsagePanel());
+const onUsagePage = () => true;
+const Ee = () => renders.push(usageSyncMessage() + (usageError ? ' id="retry-usage-btn"' : "") + renderUsageContent());
 const lastRender = () => renders.at(-1);
 const tick = () => new Promise(setImmediate);
 const Re = {
@@ -643,64 +644,68 @@ function response(request, total, source = request.mode, date = "2026-12-03") {
   assert.equal(selectedHeatmapDate, "2026-12-03");
   assert.doesNotMatch(lastRender(), /同步中|快照/);
 
-  // Switching away and back joins a pending request for the original period.
+  // Returning to the same period supersedes its earlier in-flight generation.
   const staleToday = fetchUsageStats("today");
   const staleSeven = fetchUsageStats("7d");
   const today = fetchUsageStats("today");
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
   assert.doesNotMatch(lastRender(), /周期总计|19 tok/);
-  response(requests[2], null, "snapshot_miss");
+  response(requests[2], 80);
+  await tick();
+  assert.equal(requests.length, 5);
+  assert.equal(usageStats, null);
+  response(requests[4], null, "snapshot_miss");
   await tick();
   assert.match(lastRender(), /同步中…/);
   assert.doesNotMatch(lastRender(), /周期总计/);
-  assert.deepEqual([requests[4].mode, requests[4].period], ["full", "today"]);
-  response(requests[4], 23);
+  assert.deepEqual([requests[5].mode, requests[5].period], ["full", "today"]);
+  response(requests[5], 23);
   await today;
   response(requests[3], 70); // Late snapshot cannot replace completed full data.
   await Promise.all([staleToday, staleSeven]);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
   assert.equal(usageStats.totals.total_tokens, 23);
   assert.equal(usageStats.period, "today");
 
   const snapshotError = fetchUsageStats("30d");
-  response(requests[5], 35);
+  response(requests[6], 35);
   await tick();
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 7);
   assert.equal(timers.size, 1);
   assert.equal(frames.size, 1);
   document.hidden = true;
   timers.values().next().value(); // No frames fire after the iframe is hidden.
   await tick();
   assert.equal(frames.size, 0);
-  assert.equal(requests[6].mode, "full");
-  requests[6].reject(new Error("offline"));
+  assert.equal(requests[7].mode, "full");
+  requests[7].reject(new Error("offline"));
   await snapshotError;
   assert.match(lastRender(), /快照 .+ · 同步失败/);
   assert.match(lastRender(), /id="retry-usage-btn"/);
   assert.match(lastRender(), /35 tok/);
 
   const oldFull = fetchUsageStats("all");
-  response(requests[7], 12);
+  response(requests[8], 12);
   await tick();
   assert.equal(usageStats.totals.total_tokens, 19); // Never downgrade a same-period full result.
   const current = fetchUsageStats("7d");
-  response(requests[9], null, "snapshot_miss");
+  response(requests[10], null, "snapshot_miss");
   await tick();
-  response(requests[8], 99);
+  response(requests[9], 99);
   await oldFull;
   assert.equal(usageLoading, true);
   assert.equal(usageStats, null);
-  response(requests[10], 44, "full", "2026-12-04");
+  response(requests[11], 44, "full", "2026-12-04");
   await current;
   assert.equal(usageStats.totals.total_tokens, 44);
   assert.equal(selectedHeatmapDate, "");
 
   const hidden = fetchUsageStats("30d");
-  response(requests[11], 36);
+  response(requests[12], 36);
   await tick();
   assert.equal(frames.size + timers.size, 0);
-  assert.equal(requests[12].mode, "full");
-  response(requests[12], 37);
+  assert.equal(requests[13].mode, "full");
+  response(requests[13], 37);
   await hidden;
   assert.equal(usageStats.totals.total_tokens, 37);
 })().catch(error => { console.error(error); process.exitCode = 1; });
@@ -710,7 +715,7 @@ function response(request, total, source = request.mode, date = "2026-12-03") {
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the panel JavaScript checks")
     def test_panel_isolates_timeline_when_stopping_a_newly_selected_run(self):
-        html = (ROOT / "plugin" / "codex-in-anti" / "assets" / "app.html").read_text(encoding="utf-8")
+        html = (ROOT / "plugin" / "agy-codex-worker" / "assets" / "app.html").read_text(encoding="utf-8")
         fragments = (
             html[html.index("function nf("):html.index("function Wo(")],
             html[html.index("async function pl("):html.index("function af(")],
@@ -730,12 +735,12 @@ const Re = {callServerTool({name, arguments: args}) {
   return new Promise((resolve, reject) => requests.push({name, args, resolve, reject}));
 }};
 const Ct = "panel", Or = [{run_id:"one"}, {run_id:"two"}];
-const usageOpen = false, usageStats = null;
-let usageScroll;
+const onUsagePage = () => false, onRunsPage = () => true, timelineVisible = () => true;
 let lt, xe, filterMenuOpen = false;
 let Nr, Un, ut, Dn, An, Cn, ct, Er, Rr, hl, ll = false;
 const Wo = () => {}, ef = () => {};
 const renderPanelHeader = () => `tab:${lt}`;
+const renderRunsControls = () => "";
 const renderRunHeader = run => `header:${run.run_id}`;
 const renderPrompt = () => "", Oy = () => "";
 const renderTimeline = run => `timeline:${run.run_id}:${Nr.map(event => event.message).join(",")}`;

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Worker</title>
+  <title>agy-codex-worker</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -77,7 +77,25 @@
       padding: 0 12px 10px;
     }
 
-    .app.is-panel { height: 100vh; overflow-y: auto; }
+    .app.is-panel { height: 100vh; overflow: hidden; }
+
+    .panel-page {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      min-width: 0;
+      overflow-y: auto;
+    }
+    .runs-page { gap: 8px; }
+    .runs-actions {
+      display: flex;
+      flex: none;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
 
     .app.is-inline {
       max-height: max(0px, calc(var(--inline-max-height, 800px) - 2 * var(--inline-block-padding)));
@@ -295,7 +313,7 @@
     .chev { width: 12px; height: 12px; opacity: 0.8; }
     .chev.open { transform: rotate(90deg); }
 
-    .usage-panel, .update-panel, .run-header, .handoff {
+    .update-panel, .run-header, .handoff {
       min-width: 0;
       padding: 10px;
       border: 1px solid var(--border);
@@ -304,7 +322,7 @@
       box-shadow: var(--shadow);
     }
 
-    .usage-panel, .update-panel {
+    .update-panel {
       display: flex;
       flex-direction: column;
       gap: 9px;
@@ -312,12 +330,10 @@
       overscroll-behavior: contain;
     }
 
-    .usage-panel > *, .update-panel > * { flex: none; }
-    .usage-panel { max-height: min(360px, 43vh); }
-    .update-panel { max-height: min(250px, 36vh); }
-    .app.is-panel .usage-panel, .app.is-panel .update-panel { min-height: min(64px, 36vh); }
+    .update-panel > * { flex: none; }
+    .update-panel { flex: none; max-height: min(250px, 36vh); }
 
-    .usage-head, .update-head, .heatmap-head {
+    .update-head, .heatmap-head {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -325,28 +341,46 @@
       gap: 6px 10px;
     }
 
-    .usage-head strong, .heatmap-head strong, .update-head strong { font-weight: 650; }
-    .usage-note { color: var(--muted); font-size: 11.5px; }
-    .usage-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-    #usage-project { max-width: min(40vw, 220px); font: inherit; color: var(--ink); background: var(--surface); }
-
-    .usage-periods {
-      display: inline-flex;
+    .heatmap-head strong, .update-head strong { font-weight: 650; }
+    .usage-page { --control-height: 32px; gap: 12px; scrollbar-gutter: stable; }
+    .usage-toolbar {
+      position: sticky;
+      z-index: 2;
+      top: 0;
+      display: flex;
+      flex: none;
+      align-items: center;
       flex-wrap: wrap;
+      gap: 8px;
+      padding: 4px 3px 9px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .usage-note { color: var(--muted); font-size: 12px; }
+    .usage-sync { margin-inline-start: auto; }
+    .usage-error {
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: var(--warning-bg);
+      color: var(--warning);
+    }
+    .page-switcher, .usage-periods {
+      display: inline-flex;
       gap: 2px;
       padding: 2px;
-      border: 1px solid var(--border-soft);
+      border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--surface-muted);
     }
 
+    .usage-periods, .project-trigger, .usage-refresh { min-height: var(--control-height); }
     .usage-pill {
-      padding: 2px 7px;
+      padding: 2px 8px;
       border: 1px solid transparent;
       border-radius: 5px;
       background: transparent;
       color: var(--muted);
-      font-size: 11px;
+      font-size: 12px;
       white-space: nowrap;
     }
 
@@ -359,16 +393,62 @@
       font-weight: 600;
     }
 
+    .project-picker { position: relative; min-width: 0; flex: 1 1 145px; max-width: 280px; }
+    .project-trigger {
+      width: 100%;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .project-trigger .ico, .project-trigger .chev { flex: none; }
+    .project-label, .project-path {
+      display: block;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .project-path { color: var(--subtle); font-size: 11px; }
+    .project-listbox {
+      position: absolute;
+      inset: calc(100% + 4px) 0 auto;
+      max-height: clamp(48px, calc(100vh - 162px), 280px);
+      overflow: auto;
+      overscroll-behavior: contain;
+      padding: 4px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .project-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .project-option[aria-selected="true"] { color: var(--info); font-weight: 600; }
+    .project-option[data-active], .project-option:hover { background: var(--surface-muted); }
+    .project-option[data-active] { box-shadow: inset 0 0 0 1px var(--ring); }
+    .project-option-label { min-width: 0; }
+    .usage-refresh { border-color: var(--border); border-radius: 8px; font-size: 12px; }
+    .usage-content { display: grid; gap: 12px; padding: 0 3px 5px; }
+    .usage-bottom { display: grid; gap: 12px; min-width: 0; align-items: start; }
+    @media (min-width: 920px) {
+      .usage-bottom { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); }
+    }
     .usage-kpis {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
-      gap: 6px;
+      grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
+      gap: 8px;
     }
 
     .usage-kpi {
       padding: 6px 8px;
       border: 1px solid var(--border-soft);
-      border-radius: 7px;
+      border-radius: 8px;
       background: var(--surface);
       box-shadow: var(--shadow);
     }
@@ -376,13 +456,14 @@
     .usage-kpi-label { color: var(--subtle); font-size: 11px; }
     .usage-kpi-val {
       margin-top: 1px;
-      font-size: 15px;
+      font-size: 18px;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
       overflow-wrap: anywhere;
     }
 
     .heatmap-box {
+      min-width: 0;
       padding: 8px;
       border: 1px solid var(--border-soft);
       border-radius: 7px;
@@ -449,6 +530,7 @@
     }
 
     .usage-table-wrap {
+      min-width: 0;
       max-width: 100%;
       overflow-x: auto;
       border: 1px solid var(--border-soft);
@@ -456,21 +538,51 @@
       background: var(--surface);
     }
 
-    .usage-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
-    .usage-table caption { padding: 5px 8px; text-align: left; font-weight: 650; }
+    .usage-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .usage-table caption { padding: 8px 10px; text-align: left; font-weight: 650; }
     .usage-table th, .usage-table td {
-      padding: 5px 8px;
+      padding: 6px 9px;
       text-align: right;
       white-space: nowrap;
     }
 
     .usage-table th:first-child, .usage-table td:first-child { text-align: left; }
-    .usage-table th { background: var(--surface-muted); color: var(--muted); font-weight: 600; }
-    .usage-table td { border-top: 1px solid var(--border-soft); }
+    .usage-table thead th { background: var(--surface-muted); color: var(--muted); font-weight: 600; }
+    .usage-table tbody :is(td, th) { border-top: 1px solid var(--border-soft); }
     .usage-table tr:hover td { background: var(--surface-raised); }
     .usage-table td:last-child { font-weight: 700; }
-    .project-usage { max-height: 150px; overflow: auto; }
     .project-usage tr[data-usage-project] { cursor: pointer; }
+    .project-usage td:nth-last-child(2) { font-weight: 700; }
+    .project-usage td:last-child { color: var(--subtle); font-weight: 400; }
+    .project-row-button {
+      display: block;
+      min-width: 112px;
+      max-width: min(34vw, 290px);
+      padding: 3px 4px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink);
+      text-align: start;
+    }
+    .project-row-button[aria-pressed="true"] { color: var(--info); background: var(--info-bg); }
+    .project-share {
+      display: inline-block;
+      width: 44px;
+      height: 4px;
+      margin-inline-end: 5px;
+      vertical-align: middle;
+      border-radius: 99px;
+      background: var(--surface-muted);
+    }
+    .project-share::before {
+      content: "";
+      display: block;
+      width: var(--share);
+      height: 100%;
+      border-radius: inherit;
+      background: var(--info);
+    }
 
     .update-head { justify-content: flex-start; }
     .update-repo, .update-commits code {
@@ -662,7 +774,7 @@
       overflow-wrap: anywhere;
     }
 
-    .run-strip .empty-hint, .usage-panel .empty-hint, .update-panel .empty-hint { padding: 4px 6px; }
+    .run-strip .empty-hint, .update-panel .empty-hint { padding: 4px 6px; }
     .app > .empty-hint { margin: auto 0; }
 
     .group, .group-rail, .step-item { display: flex; flex-direction: column; gap: 3px; }
@@ -800,10 +912,7 @@
     }
 
     @media (max-width: 340px) {
-      .panel-brand { display: grid; grid-template-columns: auto auto; gap: 1px 4px; }
-      .panel-brand .ico { grid-row: span 2; }
-      .panel-title { line-height: 1.2; }
-      .panel-count { justify-self: start; }
+      .usage-toolbar { gap: 6px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -813,7 +922,7 @@
 </head>
 <body>
   <div id="root" class="app">
-    <div class="empty-hint">Connecting to Codex Worker MCP host...</div>
+    <div class="empty-hint">Connecting to agy-codex-worker MCP host...</div>
   </div>
   <script type="module">
 // SEP-1865 MCP Apps over the Antigravity iframe bridge.
@@ -1032,7 +1141,7 @@ function icon(path, attrs = 'class="ico"', width = 1.4, extra = "") {
 const chevronPath = '<path d="M6 3.5L10.5 8 6 12.5"/>';
 const folderPath = '<path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.3 1.5h5.2A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z"/>';
 
-var Re = new McpApp({name: "Codex Worker", version: "0.2.0"}),Ct="run",Or=[],lt=null,xe=null,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Ho=null,Bo=null,Jo=null,hl=Date.now(),ll=!1,Er=!0,Rr=0,dl="";
+var Re = new McpApp({name: "agy-codex-worker", version: "0.2.0"}),Ct="run",Or=[],lt=null,xe=null,Nr=[],Un=new Map,ut=new Set,Dn=new Map,An=!0,Cn=!1,ct=0,Ho=null,Bo=null,Jo=null,hl=Date.now(),ll=!1,Er=!0,Rr=0,dl="";
 const be = {
   chevron: icon(chevronPath, 'class="chev"', 1.6),
   chevronDown: icon(chevronPath, 'class="chev open"', 1.6),
@@ -1043,32 +1152,28 @@ const be = {
   fileEdit: icon('<path d="M9.5 3.25l3.25 3.25-6.75 6.75H2.75V10l6.75-6.75Z"/>'),
   arrowDown: icon('<path d="M8 3v9.5"/><path d="M4 8.75L8 12.75l4-4"/>', 'width="16" height="16"', 1.8)
 };let selectedHeatmapDate="";
-let usageStats = null, usageOpen = true, usagePeriod = "all", usageLoading = false, usageError = false;
+let panelPage = "runs";
+const onRunsPage = () => Ct === "panel" && panelPage === "runs";
+const onUsagePage = () => Ct === "panel" && panelPage === "usage";
+const timelineVisible = () => Ct === "run" || onRunsPage();
+let usageStats = null, usagePeriod = "all", usageLoading = false, usageError = false;
 let usageProject = null, usageProjects = [], usageProjectsFresh = false;
-let usageScroll;
+let projectPickerOpen = false, activeProjectKey = "";
 let usageReqSeq = 0;
 const usageByPeriod = new Map();
-const usageInFlight = new Map();
 const usagePaints = new Set();
 let updateInfo=null,updateOpen=!1,updateChecking=!1,updateApplying=!1,updateNotice="",updateNoticeErr=!1,runFilter="all";
 function fmtTok(e){if(typeof e!="number"||!Number.isFinite(e))return"0";let s=e<0?"-":"",a=Math.abs(e);if(a<1e3)return s+String(Math.round(a));let u=["K","M","B","T"],i=0,v=a/1e3;while(v>=999.95&&i<u.length-1){v/=1e3;i++}let d=v>=100?1:2;return`${s}${v.toFixed(d).replace(/\.0+$/,"").replace(/(\.\d*[1-9])0+$/,"$1")}${u[i]}`}
-function requestUsageStats(period, project, mode) {
-  const key = JSON.stringify([period, project, mode]);
-  if (!usageInFlight.has(key)) {
-    const request = Re.callServerTool({name: "get_codex_usage", arguments: project ? {period, project, mode} : {period, mode}})
-      .then(result => {
-        const stats = result?.structuredContent;
-        if (result?.isError || stats?.period !== period || (stats.project_filter ?? null) !== project)
-          throw new Error("Usage request failed");
-        return stats;
-      })
-      .finally(() => usageInFlight.delete(key));
-    usageInFlight.set(key, request);
-  }
-  return usageInFlight.get(key);
+async function requestUsageStats(period, project, mode) {
+  const result = await Re.callServerTool({name: "get_codex_usage", arguments: project ? {period, project, mode} : {period, mode}});
+  const stats = result?.structuredContent;
+  if (result?.isError || stats?.period !== period || (stats.project_filter ?? null) !== project)
+    throw new Error("Usage request failed");
+  return stats;
 }
 
 function showUsageStats(key, stats) {
+  if (stats.source === "full") stats = {...stats, syncedAt: Date.now()};
   usageByPeriod.set(key, stats);
   usageStats = stats;
   if (Array.isArray(stats.projects) && (stats.source === "full" || !usageProjectsFresh)) {
@@ -1097,10 +1202,12 @@ function waitForUsagePaint() {
 }
 
 async function fetchUsageStats(period = usagePeriod, project = usageProject) {
-  if (usageLoading && period === usagePeriod && project === usageProject) return;
+  // Only coalesce repeats of the currently loading generation.
+  if (!onUsagePage() || (usageLoading && period === usagePeriod && project === usageProject)) return;
   const seq = ++usageReqSeq;
+  usagePaints.forEach(finish => finish());
   const key = JSON.stringify([period, project]);
-  const isCurrent = () => seq === usageReqSeq && period === usagePeriod && project === usageProject;
+  const isCurrent = () => seq === usageReqSeq && onUsagePage();
   usagePeriod = period;
   usageProject = project;
   usageStats = usageByPeriod.get(key) || null;
@@ -1137,6 +1244,12 @@ async function fetchUsageStats(period = usagePeriod, project = usageProject) {
   }
 }
 
+function leaveUsage() {
+  ++usageReqSeq;
+  usageLoading = projectPickerOpen = false;
+  usagePaints.forEach(finish => finish());
+}
+
 async function fetchUpdateInfo(e=!1){if(updateChecking)return;updateChecking=!0,Ee();try{let t=(await Re.callServerTool({name:"check_codex_update",arguments:{force:e}}))?.structuredContent;t&&(updateInfo=t)}catch{}finally{updateChecking=!1,Ee()}}async function triggerApplyUpdate(){if(updateApplying)return;updateApplying=!0,updateNotice="",updateNoticeErr=!1,Ee();try{let e=await Re.callServerTool({name:"apply_codex_update",arguments:{}}),t=e?.structuredContent;t?.ok?(updateNoticeErr=!1,updateNotice=t.auto_reloading?"\u5DF2\u66F4\u65B0\u5E76\u6B63\u5728\u70ED\u91CD\u8F7DMCP\u670D\u52A1\uFF0C\u8BF7\u7A0D\u5019\u91CD\u65B0\u6253\u5F00\u9762\u677F":String(t.message||"\u5DF2\u66F4\u65B0\u5E76\u91CD\u88C5"),await fetchUpdateInfo(!0)):(updateNoticeErr=!0,updateNotice=String(t?.error||e?.content?.[0]?.text||"\u66F4\u65B0\u5931\u8D25"))}catch(e){updateNoticeErr=!0,updateNotice=String(e?.message||e||"\u66F4\u65B0\u8BF7\u6C42\u5931\u8D25")}finally{updateApplying=!1,Ee()}}
 
 function renderUpdatePanel() {
@@ -1144,7 +1257,7 @@ function renderUpdatePanel() {
   const recheck = `<button class="icon-btn" id="recheck-update-btn"${updateChecking ? " disabled" : ""}>${updateChecking ? "检查中…" : "重新检查"}</button>`;
   let repo = "", compare = "", apply = "", status = "", commits = "";
   if (info) {
-    repo = `<code class="update-repo">${ie(String(info.repo || "codex-worker"))}@${ie(String(info.branch || "main"))}</code>`;
+    repo = `<code class="update-repo">${ie(String(info.repo || "agy-codex-worker"))}@${ie(String(info.branch || "main"))}</code>`;
     if (info.compare_url) {
       compare = `<button class="icon-btn" data-open-url="${ie(info.compare_url)}">GitHub 对比</button>`;
     }
@@ -1231,77 +1344,198 @@ function renderHeatmap(hm) {
   </div>`;
 }
 
-function usageProjectLabel(project) {
-  return ie(project.project_key === "unknown" ? "未知项目" : project.display_name);
+const usagePeriods = [["all", "全部"], ["today", "今日"], ["7d", "7天"], ["30d", "30天"]];
+const allProjects = {project_key: "", project_name: "全部项目"};
+
+function usageProjectName(project) {
+  if (project.project_key === "unknown") return "Unknown project";
+  return project.project_name || project.display_name || project.project_key;
 }
 
-function renderUsagePanel() {
-  const periods = [["all", "全部"], ["today", "今日"], ["7d", "7天"], ["30d", "30天"]];
-  const controls = periods.map(([period, label]) => {
-    const active = usagePeriod === period;
-    return `<button class="usage-pill${active ? " active" : ""}" data-usage-period="${period}" aria-pressed="${active}">${label}</button>`;
-  }).join("");
-  const options = usageProjects.map(project => `<option value="${ie(project.project_key)}"${
-    project.project_key === usageProject ? " selected" : ""
-  }>${usageProjectLabel(project)}</option>`).join("");
-  const missing = usageProject && !usageProjects.some(p => p.project_key === usageProject)
-    ? `<option value="${ie(usageProject)}" selected>${usageProjectLabel({project_key: usageProject, display_name: usageProject})}</option>` : "";
-  const head = `<div class="usage-head">
-    <strong>用量统计</strong>
-    <div class="usage-controls"><div class="usage-periods" role="group" aria-label="统计周期">${controls}</div>
-      <select id="usage-project" aria-label="按项目筛选"><option value="">全部项目</option>${options}${missing}</select>
-    </div>
-  </div>`;
+function usageProjectPath(project) {
+  return project.project_path || (project.project_key === "unknown" ? "" : project.project_key);
+}
 
-  const snapshotTime = usageStats?.source === "snapshot" && Number.isFinite(usageStats.snapshot_created_at)
-    ? `快照 ${new Date(usageStats.snapshot_created_at * 1000).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"})}`
-    : "";
-  const syncText = usageError ? "同步失败" : usageLoading ? "同步中…" : "";
-  const statusText = [snapshotTime, syncText].filter(Boolean).join(" · ");
-  const status = statusText ? `<div class="usage-note"><span role="status">${statusText}</span>${
-    usageError ? ' <button class="icon-btn" id="retry-usage-btn">重试</button>' : ""
-  }</div>` : "";
-  let contents = status ? "" : '<div class="empty-hint">暂无用量数据</div>';
-  if (usageStats) {
-    const totals = usageStats.totals || {};
-    const today = usageStats.today || {};
-    const indicators = [
-      ["周期总计", fmtTok(displayedUsage(totals)), usageTooltip(totals)],
-      ["今日消耗", fmtTok(displayedUsage(today)), usageTooltip(today)],
-      ["缓存命中率", typeof totals.cache_hit_rate === "number" ? `${totals.cache_hit_rate}%` : "N/A"],
-      ["运行次数", (totals.runs || 0).toLocaleString()]
-    ];
-    const kpis = indicators.map(([label, value, title]) => `<div class="usage-kpi">
-      <div class="usage-kpi-label">${label}</div>
-      <div class="usage-kpi-val"${title ? ` title="${ie(title)}"` : ""}>${value}</div>
-    </div>`).join("");
-    const models = Array.isArray(usageStats.by_model) ? usageStats.by_model : [];
-    const projects = usageStats.by_project || [];
-    const legacy = totals.unattributed_tokens
-      ? `<div class="usage-note">周期总计含旧版未细分用量 ${fmtTok(totals.unattributed_tokens)} tok</div>`
-      : "";
-    const breakdown = models.length ? `<div class="usage-table-wrap" tabindex="0" role="region" aria-label="模型用量明细">
-      <table class="usage-table">
-        <caption>按模型明细</caption>
-        <thead><tr><th scope="col">模型</th><th scope="col">次数</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Reasoning</th><th scope="col">总计</th></tr></thead>
-        <tbody>${models.map(model => {
-          const rate = typeof model.cache_hit_rate === "number" ? ` (${model.cache_hit_rate}%)` : "";
-          return `<tr><td>${ie(String(model.model || "unknown"))}</td><td>${model.runs || 0}</td><td>${fmtTok(model.input_tokens)}</td><td>${fmtTok(model.cached_input_tokens)}${rate}</td><td>${fmtTok(model.output_tokens)}</td><td>${fmtTok(model.reasoning_output_tokens)}</td><td title="${ie(usageTooltip(model))}">${fmtTok(displayedUsage(model))}</td></tr>`;
-        }).join("")}</tbody>
-      </table>
-    </div>` : '<div class="empty-hint">该时间段暂无记录</div>';
-    const byProject = projects.length ? `<div class="usage-table-wrap project-usage" tabindex="0" role="region" aria-label="按项目汇总"><table class="usage-table">
-      <caption>按项目汇总</caption><thead><tr><th scope="col">项目</th><th scope="col">次数</th><th scope="col">总计</th></tr></thead>
-      <tbody>${projects.map(p => {
-        const active = p.project_key === usageProject;
-        return `<tr data-usage-project="${ie(p.project_key)}"><td><button class="usage-pill${active ? " active" : ""}"
-          aria-pressed="${active}" title="${ie(p.project_path || "")}">${usageProjectLabel(p)}</button></td>
-          <td>${p.runs}</td><td title="${ie(usageTooltip(p))}">${fmtTok(displayedUsage(p))}</td></tr>`;
-      }).join("")}</tbody>
-    </table></div>` : "";
-    contents = `<div class="usage-kpis">${kpis}</div>${legacy}${byProject}${renderHeatmap(usageStats.heatmap)}${breakdown}`;
+function projectLabel(project) {
+  const name = usageProjectName(project), path = usageProjectPath(project);
+  const ambiguous = path && project.display_name && project.display_name !== name;
+  return `<span class="project-label">${ie(name)}</span>${ambiguous
+    ? `<span class="project-path">${ie(path)}</span>` : ""}`;
+}
+
+function projectOptions() {
+  const options = [allProjects, ...usageProjects];
+  if (usageProject && !options.some(p => p.project_key === usageProject))
+    options.push({project_key: usageProject});
+  return options;
+}
+
+function syncUsagePicker(reveal = false) {
+  const trigger = document.getElementById("usage-project");
+  const listbox = document.getElementById("usage-project-list");
+  const options = projectOptions();
+  const selected = options.find(p => p.project_key === (usageProject || "")) || allProjects;
+  const path = usageProjectPath(selected);
+  const label = usageProjectName(selected);
+  trigger.querySelector(".project-label").textContent = label;
+  trigger.setAttribute("title", path || label);
+  trigger.setAttribute("aria-label", `按项目筛选：${selected.display_name || label}`);
+  trigger.setAttribute("aria-expanded", String(projectPickerOpen));
+  trigger.classList.toggle("is-filtered", Boolean(usageProject));
+  listbox.hidden = !projectPickerOpen;
+  if (!projectPickerOpen) {
+    trigger.removeAttribute("aria-activedescendant");
+    return;
   }
-  return `<div class="usage-panel" role="region" aria-label="用量统计">${head}${status}${contents}</div>`;
+  if (!options.some(p => p.project_key === activeProjectKey)) activeProjectKey = selected.project_key;
+  const scrollTop = listbox.scrollTop;
+  const activeId = `project-option-${options.findIndex(p => p.project_key === activeProjectKey)}`;
+  listbox.innerHTML = options.map((p, index) => {
+    const current = p.project_key === selected.project_key;
+    return `<div role="option" id="project-option-${index}" data-project-option="${ie(p.project_key)}" aria-selected="${current}"${p.project_key === activeProjectKey ? " data-active" : ""} title="${ie(usageProjectPath(p) || usageProjectName(p))}">
+      <span class="project-option-label">${projectLabel(p)}</span>${current ? '<span aria-hidden="true">✓</span>' : ""}
+    </div>`;
+  }).join("");
+  trigger.setAttribute("aria-activedescendant", activeId);
+  listbox.scrollTop = scrollTop;
+  if (reveal) {
+    const active = document.getElementById(activeId);
+    if (active.offsetTop < listbox.scrollTop) listbox.scrollTop = active.offsetTop;
+    else if (active.offsetTop + active.offsetHeight > listbox.scrollTop + listbox.clientHeight)
+      listbox.scrollTop = active.offsetTop + active.offsetHeight - listbox.clientHeight;
+  }
+}
+
+function closeProjectPicker() {
+  projectPickerOpen = false;
+  syncUsagePicker();
+}
+
+function chooseUsageProject(key, toggle = false) {
+  const project = !key || (toggle && key === usageProject) ? null : key;
+  if (projectPickerOpen) closeProjectPicker();
+  if (project !== usageProject) fetchUsageStats(usagePeriod, project);
+}
+
+function bindUsagePicker() {
+  const trigger = document.getElementById("usage-project");
+  const listbox = document.getElementById("usage-project-list");
+  trigger.addEventListener("click", () => {
+    projectPickerOpen = !projectPickerOpen;
+    activeProjectKey = usageProject || "";
+    syncUsagePicker(projectPickerOpen);
+  });
+  trigger.addEventListener("keydown", event => {
+    const {key} = event;
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter", " ", "Escape", "Tab"].includes(key)) return;
+    if (key === "Tab" || key === "Escape") {
+      if (!projectPickerOpen) return;
+      closeProjectPicker();
+      if (key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        trigger.focus({preventScroll: true});
+      }
+      return;
+    }
+    event.preventDefault();
+    const keys = projectOptions().map(p => p.project_key);
+    if (key === "Enter" || key === " ") {
+      if (projectPickerOpen) chooseUsageProject(activeProjectKey);
+      else trigger.click();
+      return;
+    }
+    const current = projectPickerOpen ? keys.indexOf(activeProjectKey) : -1;
+    const index = key === "Home" ? 0 : key === "End" ? keys.length - 1 :
+      current === -1 ? (key === "ArrowDown" ? 0 : keys.length - 1) :
+      (current + (key === "ArrowDown" ? 1 : -1) + keys.length) % keys.length;
+    activeProjectKey = keys[index];
+    projectPickerOpen = true;
+    syncUsagePicker(true);
+  });
+  // Keep DOM focus on the combobox while interacting with its listbox.
+  listbox.addEventListener("mousedown", event => {
+    if (event.target.closest("[data-project-option]")) event.preventDefault();
+  });
+  listbox.addEventListener("click", event => {
+    const option = event.target.closest("[data-project-option]");
+    if (option) {
+      trigger.focus({preventScroll: true});
+      chooseUsageProject(option.dataset.projectOption);
+    }
+  });
+}
+
+function usageSyncMessage() {
+  const format = timestamp => new Date(timestamp).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
+  const timestamp = usageStats?.source === "snapshot" && Number.isFinite(usageStats.snapshot_created_at)
+    ? `快照 ${format(usageStats.snapshot_created_at * 1000)}`
+    : usageStats?.syncedAt ? `已更新 ${format(usageStats.syncedAt)}` : "";
+  return [timestamp, usageError ? "同步失败" : usageLoading ? "同步中…" : ""].filter(Boolean).join(" · ");
+}
+
+function renderUsagePage() {
+  return `<section class="panel-page usage-page" id="usage-page" aria-label="Usage">
+    <div class="usage-toolbar">
+      <div class="usage-periods" role="group" aria-label="统计周期">${usagePeriods.map(([period, label]) =>
+        `<button class="usage-pill" data-usage-period="${period}" aria-pressed="false">${label}</button>`).join("")}</div>
+      <div class="project-picker">
+        <button type="button" class="filter-trigger project-trigger" id="usage-project" role="combobox"
+          aria-haspopup="listbox" aria-expanded="false" aria-controls="usage-project-list">
+          ${panelIcon("project")}<span class="project-label"></span><span class="filter-caret" aria-hidden="true">${be.chevron}</span>
+        </button>
+        <div class="project-listbox" id="usage-project-list" role="listbox" aria-label="项目" hidden></div>
+      </div>
+      <span class="usage-sync usage-note" id="usage-sync" role="status"></span>
+      <button class="icon-btn usage-refresh" id="refresh-usage-btn">${panelIcon("refresh")}刷新</button>
+    </div>
+    <div class="usage-error" id="usage-error" hidden>用量同步失败。 <button class="icon-btn" id="retry-usage-btn">重试</button></div>
+    <div class="usage-content" id="usage-content"></div>
+  </section>`;
+}
+
+function renderUsageContent() {
+  if (!usageStats) return usageLoading || usageError ? "" : '<div class="empty-hint">暂无用量数据</div>';
+  const totals = usageStats.totals || {};
+  const today = usageStats.today || {};
+  const indicators = [
+    ["周期总计", fmtTok(displayedUsage(totals)), usageTooltip(totals)],
+    ["今日消耗", fmtTok(displayedUsage(today)), usageTooltip(today)],
+    ["缓存命中率", typeof totals.cache_hit_rate === "number" ? `${totals.cache_hit_rate}%` : "N/A"],
+    ["运行次数", (totals.runs || 0).toLocaleString()]
+  ];
+  const kpis = indicators.map(([label, value, title]) => `<div class="usage-kpi">
+    <div class="usage-kpi-label">${label}</div>
+    <div class="usage-kpi-val"${title ? ` title="${ie(title)}"` : ""}>${value}</div>
+  </div>`).join("");
+  const models = usageStats.by_model || [];
+  const projects = usageStats.by_project || [];
+  const legacy = totals.unattributed_tokens
+    ? `<div class="usage-note">周期总计含旧版未细分用量 ${fmtTok(totals.unattributed_tokens)} tok</div>` : "";
+  const breakdown = models.length ? `<div class="usage-table-wrap" tabindex="0" role="region" aria-label="按模型汇总">
+    <table class="usage-table">
+      <caption>按模型汇总</caption>
+      <thead><tr><th scope="col">模型</th><th scope="col">次数</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Reasoning</th><th scope="col">总计</th></tr></thead>
+      <tbody>${models.map(model => {
+        const rate = typeof model.cache_hit_rate === "number" ? ` (${model.cache_hit_rate}%)` : "";
+        return `<tr><td>${ie(String(model.model || "unknown"))}</td><td>${model.runs || 0}</td><td>${fmtTok(model.input_tokens)}</td><td>${fmtTok(model.cached_input_tokens)}${rate}</td><td>${fmtTok(model.output_tokens)}</td><td>${fmtTok(model.reasoning_output_tokens)}</td><td title="${ie(usageTooltip(model))}">${fmtTok(displayedUsage(model))}</td></tr>`;
+      }).join("")}</tbody>
+    </table>
+  </div>` : "";
+  const byProject = projects.length ? `<div class="usage-table-wrap project-usage" tabindex="0" role="region" aria-label="按项目汇总">
+    <table class="usage-table">
+      <caption>按项目汇总</caption>
+      <thead><tr><th scope="col">项目</th><th scope="col">次数</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">总计</th><th scope="col">占比</th></tr></thead>
+      <tbody>${projects.map(p => {
+        const share = Math.min(100, Math.round(100 * displayedUsage(p) / (displayedUsage(totals) || 1)));
+        return `<tr data-usage-project="${ie(p.project_key)}"><th scope="row"><button class="project-row-button"
+          aria-pressed="${p.project_key === usageProject}" title="${ie(usageProjectPath(p))}">${projectLabel(p)}</button></th>
+          <td>${p.runs || 0}</td><td>${fmtTok(p.input_tokens)}</td><td>${fmtTok(p.cached_input_tokens)}</td><td>${fmtTok(p.output_tokens)}</td>
+          <td title="${ie(usageTooltip(p))}">${fmtTok(displayedUsage(p))}</td><td><span class="project-share" aria-hidden="true" style="--share:${share}%"></span>${share}%</td></tr>`;
+      }).join("")}</tbody>
+    </table>
+  </div>` : '<div class="empty-hint">该时间段暂无项目记录</div>';
+  return `<div class="usage-kpis">${kpis}</div>${legacy}${byProject}<div class="usage-bottom">${renderHeatmap(usageStats.heatmap)}${breakdown}</div>`;
 }
 
 function Zn(e){let t=Math.max(0,Math.round(e));if(t<60)return`${t}s`;let n=Math.floor(t/60),o=t%60;return`${n}m ${o}s`}
@@ -1356,10 +1590,13 @@ function of(run) {
     if (typeof run.latest_seq === "number") ct = run.latest_seq;
   }
 }
-function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}function Iy(){if(Ct==="panel"&&Jo===null)Jo=window.setInterval(vl,3e3)}async function pl() {
-  if (!lt || ll || xe?.run_id !== lt || runDetailStatus) return;
+function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.clearInterval(Bo),Bo=null)}
+function gl(){Jo!==null&&(window.clearInterval(Jo),Jo=null)}
+function Iy(){if(onRunsPage()&&Jo===null)Jo=window.setInterval(vl,3e3)}
+async function pl() {
+  if (!timelineVisible() || !lt || ll || xe?.run_id !== lt || runDetailStatus) return;
   const seq = sfSeq, runId = lt;
-  ll = true;
+  const request = ll = {};
   try {
     const run = (await Re.callServerTool({
       name: "get_run_events", arguments: {run_id: runId, since_seq: ct}
@@ -1373,7 +1610,7 @@ function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.c
     if (typeof run.latest_seq === "number") ct = run.latest_seq;
     if (run.status !== "running") {
       Wo();
-      if (Ct === "panel" && previous?.status === "running") vl();
+      if (onRunsPage() && previous?.status === "running") vl();
     }
     if (events.length || run.status !== previous?.status || ct !== previousSeq
       || runEffort(run) !== runEffort(previous)
@@ -1381,10 +1618,11 @@ function Wo(){Ho!==null&&(window.clearInterval(Ho),Ho=null),Bo!==null&&(window.c
       || (run.error ?? null) !== (previous?.error ?? null)
       || JSON.stringify(run.result ?? null) !== JSON.stringify(previous?.result ?? null)) Ee();
   } catch {} finally {
-    ll = false;
+    if (ll === request) ll = null;
   }
 }
-function af(){Wo(),!(!lt||!xe||xe.status!=="running")&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}let vlInFlight = false;
+function af(){Wo(),timelineVisible()&&lt&&xe?.status==="running"&&(Ho=window.setInterval(()=>{pl()},350),Bo=window.setInterval(()=>{let e=document.getElementById("elapsed-timer");if(e&&xe?.status==="running"){let t=Math.max(0,(Date.now()-hl)/1e3);e.textContent=`\u8FD0\u884C\u4E2D ${Zn(t)}`}},500),pl())}
+let vlInFlight = null;
 let sfSeq = 0;
 let sfInFlight = null;
 let userSelectedRun = false;
@@ -1392,14 +1630,15 @@ let runDetailStatus = "";
 let runListStatus = "";
 
 async function vl() {
-  if (vlInFlight) return;
-  vlInFlight = true;
+  if (!onRunsPage() || vlInFlight) return;
+  const request = vlInFlight = {};
   const previousRuns = Or;
+  const isCurrent = () => onRunsPage() && vlInFlight === request && Or === previousRuns;
   try {
     const result = await Re.callServerTool({
       name: "list_runs", arguments: {limit: 30}
     });
-    if (Ct !== "panel" || Or !== previousRuns) return;
+    if (!isCurrent()) return;
     const data = result?.structuredContent;
     if (result?.isError || !Array.isArray(data?.runs)) throw new Error("Run list unavailable");
     const fingerprint = tf(data.runs);
@@ -1407,19 +1646,20 @@ async function vl() {
     dl = fingerprint;
     Or = data.runs;
     runListStatus = "";
-    if (!lt && Or.length) sf(getFilteredRuns(Or)[0].run_id);
+    if (!lt && Or.length) sf((getFilteredRuns(Or)[0] || Or[0]).run_id);
     else Ee();
   } catch {
-    if (Ct === "panel" && Or === previousRuns && runListStatus !== "error") {
+    if (isCurrent() && runListStatus !== "error") {
       runListStatus = "error";
       Ee();
     }
   } finally {
-    vlInFlight = false;
+    if (vlInFlight === request) vlInFlight = null;
   }
 }
 
 async function sf(runId, fresh = false) {
+  if (!timelineVisible()) return;
   const seq = ++sfSeq;
   Wo();
   if (lt !== runId || xe?.run_id !== runId) {
@@ -1452,6 +1692,36 @@ async function sf(runId, fresh = false) {
     }
   } finally {
     if (sfInFlight === request) sfInFlight = null;
+  }
+}
+
+function pauseRuns() {
+  ++sfSeq;
+  vlInFlight = sfInFlight = ll = null;
+  Wo();
+  gl();
+}
+
+function switchPanelPage(page) {
+  if (Ct !== "panel" || page === panelPage) return;
+  panelPage = page;
+  if (onUsagePage()) {
+    pauseRuns();
+    filterMenuOpen = false;
+    clearTimeout(updateTimer);
+    updateTimer = null;
+    fetchUsageStats();
+  } else {
+    leaveUsage();
+    Ee();
+    Iy();
+    vl();
+    if (lt) {
+      if (xe?.run_id !== lt || runDetailStatus) sf(lt);
+      else if (xe.status === "running") af();
+      else pl();
+    }
+    scheduleUpdateCheck();
   }
 }
 
@@ -1515,7 +1785,6 @@ function Oy(run) {
 
 const panelIcons = {
   brand: '<path d="m8 1.75 5.5 3.125v6.25L8 14.25l-5.5-3.125v-6.25L8 1.75Z"/><path d="m2.75 5 5.25 3 5.25-3M8 8v6"/>',
-  usage: '<path d="M2.5 2.75v10.5h11M5.5 10.5V7.75M8.5 10.5v-5M11.5 10.5v-7"/>',
   update: '<path d="M8 10.5v-8m-3 3 3-3 3 3M3 10v2.25A1.25 1.25 0 0 0 4.25 13.5h7.5A1.25 1.25 0 0 0 13 12.25V10"/>',
   refresh: '<path d="M13.5 3v3.5H10M13.25 6.25a5.5 5.5 0 1 0 .05 3.4"/>',
   chat: '<path d="M2.5 3.75A1.5 1.5 0 0 1 4 2.25h8a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H6.75L3.5 13.5v-2.75H4A1.5 1.5 0 0 1 2.5 9.25v-5.5Z"/>',
@@ -1660,6 +1929,7 @@ function setFilterMenuOpen(open) {
 
 document.addEventListener("click", event => {
   if (filterMenuOpen && !event.target.closest?.(".panel-filter")) setFilterMenuOpen(false);
+  if (onUsagePage() && projectPickerOpen && !event.target.closest?.(".project-picker")) closeProjectPicker();
 }, {capture: true});
 
 document.addEventListener("keydown", event => {
@@ -1670,6 +1940,15 @@ document.addEventListener("keydown", event => {
 });
 
 function renderPanelHeader() {
+  return `<header class="panel-topbar">
+    <div class="panel-brand">${panelIcon("brand")}<span class="panel-title">agy-codex-worker</span></div>
+    <nav class="page-switcher" aria-label="面板页面">${[["runs", "Runs"], ["usage", "Usage"]].map(([page, label]) =>
+      `<button class="usage-pill${panelPage === page ? " active" : ""}" data-panel-page="${page}"
+        aria-pressed="${panelPage === page}">${label}</button>`).join("")}</nav>
+  </header>`;
+}
+
+function renderRunsControls() {
   const visibleRuns = getFilteredRuns(Or);
   const running = Or.filter(run => run.status === "running").length;
   const hasUpdate = updateInfo?.update_available;
@@ -1689,20 +1968,17 @@ function renderPanelHeader() {
       ${run.source === "cli" ? '<span class="run-source">CLI</span>' : ""}
     </button>`;
   }).join("");
-  return `<header class="panel-topbar">
-    <div class="panel-brand">${panelIcon("brand")}<span class="panel-title">Codex Worker</span>
-      <span class="panel-count${running ? " is-active" : ""}">${running ? `运行中 ${running}` : `${Or.length} 条记录`}</span>
-    </div>
+  return `<div class="runs-actions">
+    <span class="panel-count${running ? " is-active" : ""}">${running ? `运行中 ${running}` : `${Or.length} 条记录`}</span>
     <div class="panel-tools" role="group" aria-label="面板操作">
-      <button class="icon-btn${usageOpen ? " active" : ""}" id="toggle-usage-btn" aria-expanded="${usageOpen}">${panelIcon("usage")}用量</button>
       <button class="icon-btn${updateOpen ? " active" : ""}${hasUpdate ? " has-update" : ""}" id="toggle-update-btn" aria-expanded="${updateOpen}">${panelIcon("update")}${hasUpdate ? '<span class="update-dot" aria-hidden="true"></span>有更新' : "更新"}</button>
       <button class="icon-btn" id="refresh-runs-btn">${panelIcon("refresh")}刷新</button>
     </div>
-  </header>
+  </div>
   ${renderFilterBar()}
   <div class="run-strip" role="group" aria-label="运行记录">${tabs || (listError ? "" : `<span class="empty-hint">${emptyList}</span>`)}</div>
   ${listError}
-  ${usageOpen ? renderUsagePanel() : updateOpen ? renderUpdatePanel() : ""}`;
+  ${updateOpen ? renderUpdatePanel() : ""}`;
 }
 
 function renderOriginBar(run) {
@@ -1803,73 +2079,19 @@ function renderTimeline(run) {
   </div>`;
 }
 
-const scrollerSelectors = [".run-strip", ".filter-menu", ".usage-panel", ".heatmap-body", ".project-usage", ".usage-table-wrap:not(.project-usage)", ".update-panel", ".shell", ".handoff", ".prompt-strip.expanded .prompt-strip-text"];
-const focusAttributes = ["data-select-run", "data-filter-key", "data-run-filter", "data-toggle-group", "data-toggle-cmd", "data-open-file", "data-open-url", "data-usage-period", "data-hm-date"];
+const scrollerSelectors = ["#runs-page", ".run-strip", ".filter-menu", ".update-panel", ".shell", ".handoff", ".prompt-strip.expanded .prompt-strip-text"];
+const usageScrollers = ["#usage-page", ".heatmap-body", ".project-usage", ".usage-table-wrap:not(.project-usage)"];
+const focusAttributes = ["data-panel-page", "data-select-run", "data-filter-key", "data-run-filter", "data-toggle-group", "data-toggle-cmd", "data-open-file", "data-open-url", "data-hm-date"];
+let runsScroll, usageScroll;
 
-function Ee(focused = document.activeElement) {
-  const root = document.getElementById("root");
-  if (!root) return;
-
-  let focusSelector;
-  let projectRow;
-  if (focused && root.contains(focused)) {
-    const attribute = focusAttributes.find(name => focused.hasAttribute(name));
-    projectRow = focused.closest("[data-usage-project]");
-    if (focused.id) focusSelector = `#${CSS.escape(focused.id)}`;
-    else if (projectRow) focusSelector = `[data-usage-project="${CSS.escape(projectRow.dataset.usageProject)}"] button`;
-    else if (attribute) {
-      const base = `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
-      const section = focused.closest(".handoff, .timeline");
-      focusSelector = section ? `.${section.className} ${base}` : base;
-    } else if (focused.matches(".project-usage")) focusSelector = ".project-usage";
-    else if (focused.matches(".usage-table-wrap")) focusSelector = ".usage-table-wrap:not(.project-usage)";
-  }
-
-  const scroll = scrollerSelectors.map(selector => {
+function captureScroll(root, selectors) {
+  return selectors.flatMap(selector => {
     const element = root.querySelector(selector);
-    return element ? {selector, top: element.scrollTop, left: element.scrollLeft} : null;
-  }).filter(Boolean);
-  const previousTimeline = document.getElementById("timeline-box");
-  if (previousTimeline) {
-    Rr = previousTimeline.scrollTop;
-    Er = previousTimeline.scrollHeight - previousTimeline.scrollTop - previousTimeline.clientHeight < 36;
-  }
+    return element ? [{selector, top: element.scrollTop, left: element.scrollLeft}] : [];
+  });
+}
 
-  const panel = Ct === "panel";
-  const run = xe || (panel && lt && Or.find(item => item.run_id === lt));
-  const detailStatus = runDetailStatus === "error"
-    ? '<div class="empty-hint"><span role="status">过程记录加载失败</span> <button class="icon-btn" id="retry-run-btn">重试</button></div>'
-    : '<div class="empty-hint" role="status">正在加载过程记录…</div>';
-  let details = '<div class="empty-hint">选择或启动一个 Codex Worker 任务以查看实时过程输出。</div>';
-  if (run) {
-    details = `<div class="shell">${renderRunHeader(run)}${renderPrompt(run.prompt_preview)}${
-      xe ? renderTimeline(xe) + Oy(xe) : ""
-    }${panel && runDetailStatus ? detailStatus : ""}</div>`;
-  } else if (panel && lt) {
-    details = detailStatus;
-  }
-  let panelScrollTop = root.classList.contains("is-panel") ? root.scrollTop : 0;
-  const drawer = scroll.find(s => s.selector === ".usage-panel");
-  if (!panel || !usageOpen) usageScroll = null;
-  else if (!usageStats && usageLoading) usageScroll ??= [panelScrollTop, drawer?.top || 0];
-  else if (usageStats && usageScroll) {
-    panelScrollTop = usageScroll[0];
-    if (drawer) drawer.top = usageScroll[1];
-  }
-  document.documentElement.classList.toggle("is-panel", panel);
-  root.className = panel ? "app is-panel" : "app is-inline";
-  root.innerHTML = `${panel ? renderPanelHeader() : ""}${details}`;
-  if (!root.querySelector(".filter-menu")) filterMenuOpen = false;
-  ef();
-
-  const timeline = document.getElementById("timeline-box");
-  if (timeline) {
-    if (Er && xe.status === "running") {
-      timeline.scrollTop = timeline.scrollHeight;
-      Rr = timeline.scrollTop;
-    } else timeline.scrollTop = Rr;
-    fl(timeline);
-  }
+function restoreScroll(root, scroll) {
   for (const {selector, top, left} of scroll) {
     const element = root.querySelector(selector);
     if (element) {
@@ -1877,15 +2099,111 @@ function Ee(focused = document.activeElement) {
       element.scrollLeft = left;
     }
   }
-  if (panel) root.scrollTop = panelScrollTop;
-  if (usageStats && usageScroll && (!usageLoading || (root.scrollTop === usageScroll[0] &&
-      root.querySelector(".usage-panel")?.scrollTop === usageScroll[1]))) usageScroll = null;
-  if (focusSelector) {
-    const replacement = root.querySelector(focusSelector)
-      || (focused.matches("[data-run-filter]") ? root.querySelector("#run-filter-trigger") : null)
-      || (projectRow ? root.querySelector("#usage-project") : null);
-    replacement?.focus({preventScroll: true});
+}
+
+function preserveFocus(root, focused, fallbackRoot = root) {
+  if (!focused || !root.contains(focused)) return () => {};
+  const attribute = focusAttributes.find(name => focused.hasAttribute(name));
+  const projectRow = focused.closest("[data-usage-project]");
+  let selector, fallback;
+  if (focused.id) selector = `#${CSS.escape(focused.id)}`;
+  else if (projectRow) {
+    selector = `[data-usage-project="${CSS.escape(projectRow.dataset.usageProject)}"] button`;
+    fallback = "#usage-project";
+  } else if (attribute) {
+    const base = `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
+    const section = focused.closest(".handoff, .timeline");
+    selector = section ? `.${section.className} ${base}` : base;
+    if (attribute === "data-run-filter") fallback = "#run-filter-trigger";
+  } else if (focused.matches(".project-usage")) selector = ".project-usage";
+  else if (focused.matches(".usage-table-wrap")) selector = ".usage-table-wrap:not(.project-usage)";
+  return () => (selector && root.querySelector(selector) || fallback && fallbackRoot.querySelector(fallback))?.focus({preventScroll: true});
+}
+
+function paintUsagePage(root, focused) {
+  const content = document.getElementById("usage-content");
+  const restoreFocus = preserveFocus(content, focused, root);
+  const scroll = captureScroll(root, usageScrollers);
+  if (!usageStats && usageLoading) usageScroll ??= scroll;
+  document.getElementById("usage-sync").textContent = usageSyncMessage();
+  document.getElementById("usage-error").hidden = !usageError;
+  for (const button of root.querySelectorAll("[data-usage-period]")) {
+    const selected = button.dataset.usagePeriod === usagePeriod;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
   }
+  syncUsagePicker();
+  content.innerHTML = renderUsageContent();
+  for (const row of content.querySelectorAll("[data-usage-project]"))
+    row.addEventListener("click", () => chooseUsageProject(row.dataset.usageProject, true));
+  for (const cell of content.querySelectorAll("[data-hm-date]")) {
+    cell.addEventListener("click", () => {
+      const date = cell.dataset.hmDate;
+      selectedHeatmapDate = selectedHeatmapDate === date ? "" : date;
+      Ee(cell);
+    });
+  }
+  restoreScroll(root, usageStats && usageScroll ? usageScroll : scroll);
+  if (usageStats) usageScroll = null;
+  restoreFocus();
+}
+
+function renderRunDetails(panel) {
+  const run = xe || (panel && lt && Or.find(item => item.run_id === lt));
+  const detailStatus = runDetailStatus === "error"
+    ? '<div class="empty-hint"><span role="status">过程记录加载失败</span> <button class="icon-btn" id="retry-run-btn">重试</button></div>'
+    : '<div class="empty-hint" role="status">正在加载过程记录…</div>';
+  if (run) {
+    return `<div class="shell">${renderRunHeader(run)}${renderPrompt(run.prompt_preview)}${
+      xe ? renderTimeline(xe) + Oy(xe) : ""
+    }${panel && runDetailStatus ? detailStatus : ""}</div>`;
+  }
+  return panel && lt ? detailStatus :
+    '<div class="empty-hint">选择或启动一个 agy-codex-worker 任务以查看实时过程输出。</div>';
+}
+
+function Ee(focused = document.activeElement) {
+  const root = document.getElementById("root");
+  if (!root) return;
+  const wasUsage = root.querySelector("#usage-page");
+  if (wasUsage && onUsagePage()) {
+    paintUsagePage(root, focused);
+    return;
+  }
+  if (wasUsage) usageScroll ??= captureScroll(root, usageScrollers);
+
+  const restoreFocus = preserveFocus(root, focused);
+  const scroll = captureScroll(root, scrollerSelectors);
+  if (root.querySelector("#runs-page")) runsScroll = scroll;
+  const previousTimeline = document.getElementById("timeline-box");
+  if (previousTimeline) {
+    Rr = previousTimeline.scrollTop;
+    Er = previousTimeline.scrollHeight - previousTimeline.scrollTop - previousTimeline.clientHeight < 36;
+  }
+
+  const panel = Ct === "panel";
+  document.documentElement.classList.toggle("is-panel", panel);
+  root.className = panel ? "app is-panel" : "app is-inline";
+  root.innerHTML = panel ? renderPanelHeader() + (onUsagePage() ? renderUsagePage() :
+    `<section class="panel-page runs-page" id="runs-page" aria-label="Runs">${renderRunsControls()}${renderRunDetails(true)}</section>`)
+    : renderRunDetails(false);
+  if (!root.querySelector(".filter-menu")) filterMenuOpen = false;
+  ef();
+  if (onUsagePage()) {
+    bindUsagePicker();
+    paintUsagePage(root, null);
+  } else {
+    const timeline = document.getElementById("timeline-box");
+    if (timeline) {
+      if (Er && xe.status === "running") {
+        timeline.scrollTop = timeline.scrollHeight;
+        Rr = timeline.scrollTop;
+      } else timeline.scrollTop = Rr;
+      fl(timeline);
+    }
+    restoreScroll(root, panel && runsScroll ? runsScroll : scroll);
+  }
+  restoreFocus();
 }
 
 function fl(e){let t=document.getElementById("jump-latest-btn");if(!t)return;let n=e.scrollHeight-e.clientHeight>24,o=e.scrollHeight-e.scrollTop-e.clientHeight<36;t.style.display=n&&!o?"inline-flex":"none"}
@@ -1917,12 +2235,8 @@ function togglePrompt(button) {
 }
 
 function ef() {
-  document.querySelectorAll("[data-hm-date]").forEach(cell => {
-    cell.addEventListener("click", () => {
-      const date = cell.dataset.hmDate;
-      selectedHeatmapDate = selectedHeatmapDate === date ? "" : date;
-      Ee(cell);
-    });
+  document.querySelectorAll("[data-panel-page]").forEach(button => {
+    button.addEventListener("click", () => switchPanelPage(button.dataset.panelPage));
   });
 
   const timeline = document.getElementById("timeline-box");
@@ -2024,21 +2338,18 @@ function ef() {
   });
   document.getElementById("refresh-runs-btn")?.addEventListener("click", () => {
     vl();
-    if (usageOpen) fetchUsageStats(usagePeriod);
     if (updateOpen) fetchUpdateInfo(true);
   });
-  document.getElementById("retry-usage-btn")?.addEventListener("click", () => fetchUsageStats(usagePeriod));
+  const refreshUsage = document.getElementById("refresh-usage-btn");
+  refreshUsage?.addEventListener("click", () => fetchUsageStats());
+  document.getElementById("retry-usage-btn")?.addEventListener("click", () => {
+    refreshUsage.focus({preventScroll: true});
+    fetchUsageStats();
+  });
   document.getElementById("retry-run-btn")?.addEventListener("click", () => sf(lt, true));
   document.getElementById("retry-run-list-btn")?.addEventListener("click", vl);
-  document.getElementById("toggle-usage-btn")?.addEventListener("click", () => {
-    usageOpen = !usageOpen;
-    updateOpen = false;
-    if (usageOpen && !usageLoading) fetchUsageStats(usagePeriod);
-    else Ee();
-  });
   document.getElementById("toggle-update-btn")?.addEventListener("click", () => {
     updateOpen = !updateOpen;
-    usageOpen = false;
     Ee();
     if (updateOpen && !updateInfo) fetchUpdateInfo(false);
   });
@@ -2056,13 +2367,6 @@ function ef() {
       if (period) fetchUsageStats(period);
     });
   });
-  document.getElementById("usage-project")?.addEventListener("change", event => {
-    fetchUsageStats(usagePeriod, event.target.value || null);
-  });
-  document.querySelectorAll("[data-usage-project]").forEach(row => row.addEventListener("click", () => {
-    const key = row.getAttribute("data-usage-project");
-    fetchUsageStats(usagePeriod, key === usageProject ? null : key);
-  }));
   document.getElementById("stop-run-btn")?.addEventListener("click", stopSelectedRun);
 }
 
@@ -2074,14 +2378,17 @@ function scheduleUpdateCheck() {
   if (!updateInfo && !updateChecking && !updateTimer) {
     updateTimer = window.setTimeout(() => {
       updateTimer = null;
-      if (Ct === "panel" && !updateInfo && !updateChecking) fetchUpdateInfo(false);
+      if (onRunsPage() && !updateInfo && !updateChecking) fetchUpdateInfo(false);
     }, 800);
   }
 }
 
 function bootstrapPanel(data) {
   const entering = Ct !== "panel";
-  if (entering) userSelectedRun = false;
+  if (entering) {
+    userSelectedRun = false;
+    panelPage = "runs";
+  }
   Ct = "panel";
   Iy();
   if (data) {
@@ -2098,6 +2405,15 @@ function bootstrapPanel(data) {
       userSelectedRun = false;
     }
     const runId = keepSelection ? lt : selectedId || defaultId;
+    if (onUsagePage()) {
+      if (runId !== lt) {
+        lt = runId || null;
+        xe = null;
+        runDetailStatus = "";
+        resetTimeline();
+      }
+      return;
+    }
     if (!runId) {
       ++sfSeq;
       Wo();
@@ -2117,16 +2433,14 @@ function bootstrapPanel(data) {
   } else {
     runListStatus = "loading";
     Ee();
-    vl().then(() => { if (Ct === "panel") scheduleUpdateCheck(); });
+    vl().then(() => { if (onRunsPage()) scheduleUpdateCheck(); });
   }
-  if (entering && usageOpen) fetchUsageStats(usagePeriod);
 }
 
 Re.ontoolinput = ({arguments: args}) => {
   if (typeof args?.prompt !== "string") return;
-  ++sfSeq;
-  Wo();
-  gl();
+  if (onUsagePage()) leaveUsage();
+  pauseRuns();
   Ct = "run";
   lt = null;
   resetTimeline();
@@ -2151,9 +2465,9 @@ Re.ontoolresult = result => {
   if (data.view === "panel") {
     bootstrapPanel(data);
   } else if (typeof data.run_id === "string") {
-    ++sfSeq;
+    if (onUsagePage()) leaveUsage();
+    pauseRuns();
     Ct = "run";
-    gl();
     of(data);
     Ee();
     af();
@@ -2161,9 +2475,7 @@ Re.ontoolresult = result => {
 };
 
 Re.ontoolcancelled = () => {
-  ++sfSeq;
-  Wo();
-  gl();
+  pauseRuns();
   if (runDetailStatus === "loading") {
     runDetailStatus = "error";
     Ee();
@@ -2172,11 +2484,8 @@ Re.ontoolcancelled = () => {
 
 Re.onteardown = () => {
   Ct = "closed";
-  ++sfSeq;
-  ++usageReqSeq;
-  usagePaints.forEach(finish => finish());
-  Wo();
-  gl();
+  leaveUsage();
+  pauseRuns();
   clearTimeout(bootstrapTimer);
   clearTimeout(updateTimer);
 };
@@ -2191,7 +2500,12 @@ Re.onhostcontextchanged = context => {
   if (context.theme) cl(context.theme);
   if (context.styles?.variables) ul(context.styles.variables);
   applyInlineMaxHeight(Re.getHostContext());
+  bootstrapFromContext();
 };
+
+function bootstrapFromContext() {
+  if (Ct === "run" && !xe && Re.getHostContext()?.toolInfo?.tool?.name === "open_codex_panel") bootstrapPanel();
+}
 
 async function Ny() {
   try {
@@ -2201,14 +2515,12 @@ async function Ny() {
     if (context?.styles?.variables) ul(context.styles.variables);
     applyInlineMaxHeight(context);
 
-    bootstrapTimer = window.setTimeout(() => {
-      if (Ct !== "panel" && !xe) bootstrapPanel();
-    }, 450);
+    bootstrapTimer = window.setTimeout(bootstrapFromContext, 450);
   } catch (error) {
     const root = document.getElementById("root");
     if (root) {
       const message = ie(String(error?.message || error));
-      root.innerHTML = `<div class="empty-hint" role="alert">Could not connect to Codex Worker MCP host. ${message}</div>`;
+      root.innerHTML = `<div class="empty-hint" role="alert">Could not connect to agy-codex-worker MCP host. ${message}</div>`;
     }
   }
 }

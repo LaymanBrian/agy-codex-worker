@@ -74,6 +74,11 @@ PROGRESS_EVENTS = frozenset({
     "response.completed", "token_usage_record", "token_count",
 })
 DEFAULT_UPDATE_REPO = "LaymanBrian/agy-codex-worker"
+LEGACY_UPDATE_REPO = "LaymanBrian/codex-worker"
+PLUGIN_NAME = "agy-codex-worker"
+LEGACY_PLUGIN_NAME = "codex-in-anti"
+LEGACY_MIGRATION_MARKER = ".agy-codex-worker-migrated"
+LEGACY_CUTOVER_DEFERRED = 3
 DEFAULT_UPDATE_BRANCH = "main"
 UPDATE_CACHE_FILENAME = "update_check.json"
 UPDATE_CACHE_TTL_SEC = 6 * 3600
@@ -996,12 +1001,16 @@ def is_structured_handoff_text(text: str) -> bool:
     return isinstance(obj, dict) and {"status", "summary", "changed_files"}.issubset(obj.keys())
 
 
+def get_default_plugin_data_dir(plugin_name: str = PLUGIN_NAME) -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / plugin_name
+
+
 def get_shared_runs_dir() -> Path:
-    """Resolve the shared runs directory read by the Codex Worker MCP panel."""
+    """Resolve the shared runs directory read by the agy-codex-worker MCP panel."""
     env_dir = os.environ.get("CODEX_WORKER_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser() / "runs"
-    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-in-anti" / "runs"
+    return get_default_plugin_data_dir() / "runs"
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -2994,6 +3003,40 @@ def _prefer_ledger_row(current: dict[str, Any], candidate: dict[str, Any]) -> bo
     return not current_repaired or bool(candidate_repaired)
 
 
+def merge_legacy_usage_ledger(source: Path, target: Path) -> None:
+    """Merge quiescent legacy history while holding the destination usage locks."""
+    legacy_path = source / USAGE_LEDGER_FILENAME
+    if not legacy_path.is_file():
+        return
+    target_path = target / USAGE_LEDGER_FILENAME
+    existing = target_path.read_bytes() if target_path.exists() else b""
+    rows: dict[str, dict[str, Any]] = {}
+    unparsed = []
+    project_cache: dict[str, str] = {}
+    # Replay legacy first so the destination wins ties, including between repaired rows.
+    for index, ledger in enumerate((legacy_path.read_bytes(), existing)):
+        for line in ledger.splitlines():
+            candidate = _read_ledger_row(line)
+            if candidate is None:
+                if index == 1:
+                    unparsed.append(line + b"\n")
+                continue
+            run_id = candidate["run_id"]
+            prior = rows.get(run_id, {})
+            winner, other = (candidate, prior) if _prefer_ledger_row(prior, candidate) else (prior, candidate)
+            rows[run_id] = _merge_usage_project(
+                dict(winner), _usage_project_metadata(winner, project_cache),
+                _usage_project_metadata(other, project_cache),
+            )
+    merged = b"".join([*unparsed, *(_usage_ledger_line(row) for row in rows.values())])
+    if merged != existing or not target_path.exists():
+        _replace_usage_ledger(target / ".usage_ledger.generation", uuid.uuid4().hex.encode("ascii"),
+                              sync_directory=True)
+        _replace_usage_ledger(target_path, merged, sync_directory=True)
+    if (source / ".usage_ledger.append").is_file() or (target / ".usage_ledger.append").is_file():
+        _mark_ledger_append(target, _file_fingerprint(target_path.stat()))
+
+
 def _ledger_append_stamp(data_dir: Path) -> dict[str, Any]:
     try:
         stamp = json.loads((data_dir / ".usage_ledger.append").read_bytes())
@@ -4446,7 +4489,7 @@ def load_install_meta(base_dir: Path | None = None) -> dict[str, Any]:
 def _github_api_get_json(url: str, timeout: int = 5) -> dict[str, Any]:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "codex-worker",
+        "User-Agent": PLUGIN_NAME,
     }
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if token:
@@ -4588,6 +4631,13 @@ def _build_update_command(
     return None
 
 
+def _installed_update_repo(meta: dict[str, Any]) -> str:
+    repo = meta.get("repo")
+    if not isinstance(repo, str) or not repo.strip() or repo.strip().casefold() == LEGACY_UPDATE_REPO.casefold():
+        return DEFAULT_UPDATE_REPO
+    return repo.strip()
+
+
 def check_github_update(
     data_dir: Path,
     *,
@@ -4599,7 +4649,7 @@ def check_github_update(
     """Check GitHub (or git ls-remote fallback) for newer commits with 6h caching."""
     meta = load_install_meta(install_base_dir)
     target_repo = (
-        (repo or os.environ.get("CODEX_WORKER_UPDATE_REPO") or meta.get("repo") or DEFAULT_UPDATE_REPO)
+        (repo or os.environ.get("CODEX_WORKER_UPDATE_REPO") or _installed_update_repo(meta))
         .strip()
     )
     target_branch = (
@@ -4742,7 +4792,7 @@ def check_github_update(
 def _download_github_archive(
     repo: str, ref: str, branch: str, dest_path: Path, timeout: int = 30
 ) -> None:
-    headers = {"User-Agent": "codex-worker"}
+    headers = {"User-Agent": PLUGIN_NAME}
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -4796,12 +4846,15 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> tuple[Path, str 
     raise RuntimeError("Downloaded archive does not contain install.py.")
 
 
-def _infer_install_args(meta: dict[str, Any], install_base_dir: Path | None) -> list[str]:
+def _infer_install_args(
+    meta: dict[str, Any], install_base_dir: Path | None, *,
+    data_dir: Path | None = None, skip_reload: bool = False, force_reload: bool = False,
+) -> list[str]:
     args: list[str] = []
     plugins_dir = meta.get("plugins_dir")
     skills_dir = meta.get("skills_dir")
 
-    if not plugins_dir and install_base_dir is not None and install_base_dir.name == "codex-in-anti":
+    if not plugins_dir and install_base_dir is not None and install_base_dir.name in (PLUGIN_NAME, LEGACY_PLUGIN_NAME):
         plugins_dir = str(install_base_dir.parent)
     if not skills_dir and install_base_dir is not None and install_base_dir.name == "codex-worker":
         skills_dir = str(install_base_dir.parent)
@@ -4810,7 +4863,37 @@ def _infer_install_args(meta: dict[str, Any], install_base_dir: Path | None) -> 
         args.extend(["--plugins-dir", plugins_dir.strip()])
     if isinstance(skills_dir, str) and skills_dir.strip():
         args.extend(["--skills-dir", skills_dir.strip()])
+    if plugins_dir and "skills_dir" in meta and not skills_dir:
+        args.append("--plugin-only")
+    if skills_dir and "plugins_dir" in meta and not plugins_dir:
+        args.append("--skill-only")
+    if data_dir is not None:
+        args.extend(["--data-dir", str(data_dir.resolve())])
+    if skip_reload:
+        args.append("--skip-reload")
+    if force_reload:
+        args.append("--force-reload")
     return args
+
+
+def _update_install_result(
+    proc: subprocess.CompletedProcess[str], data_dir: Path, install_base_dir: Path | None,
+) -> dict[str, Any]:
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        result = {"ok": False, "error": f"install.py failed: {detail}"}
+        if proc.returncode == LEGACY_CUTOVER_DEFERRED:
+            result.update(reload_deferred=True, reload_message=detail)
+        return result
+    # A legacy invocation may be reading the retained backup; leave its cache alone.
+    if (install_base_dir is None or install_base_dir.name != LEGACY_PLUGIN_NAME) and (
+        data_dir.resolve() != get_default_plugin_data_dir(LEGACY_PLUGIN_NAME).resolve()
+    ):
+        try:
+            (data_dir / UPDATE_CACHE_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"ok": True}
 
 
 def _apply_github_archive_update(
@@ -4821,6 +4904,7 @@ def _apply_github_archive_update(
     target_branch: str,
     install_base_dir: Path | None = None,
     skip_reload: bool = False,
+    force_reload: bool = False,
 ) -> dict[str, Any]:
     """Download latest tarball from GitHub and run install.py without needing a local Git repo."""
     if not _is_valid_github_repo_slug(target_repo):
@@ -4853,10 +4937,9 @@ def _apply_github_archive_update(
             sys.executable,
             str(extracted_root / "install.py"),
             "--skip-doctor",
-            *_infer_install_args(meta, install_base_dir),
+            *_infer_install_args(meta, install_base_dir, data_dir=data_dir,
+                                 skip_reload=skip_reload, force_reload=force_reload),
         ]
-        if skip_reload:
-            install_cmd.append("--skip-reload")
 
         env = os.environ.copy()
         env["CODEX_WORKER_DATA_DIR"] = str(data_dir.resolve())
@@ -4877,20 +4960,13 @@ def _apply_github_archive_update(
             timeout=60,
             env=env,
         )
-        if inst_proc.returncode != 0:
-            detail = (inst_proc.stderr or inst_proc.stdout).strip() or f"exit {inst_proc.returncode}"
-            return {"ok": False, "error": f"install.py failed: {detail}"}
+        result = _update_install_result(inst_proc, data_dir, install_base_dir)
+        if not result["ok"]:
+            return result
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    cache_path = data_dir / UPDATE_CACHE_FILENAME
-    if cache_path.is_file():
-        try:
-            cache_path.unlink()
-        except OSError:
-            pass
 
     updated = bool(after_commit and before_commit != after_commit)
     if before_commit and after_commit and before_commit != after_commit:
@@ -4916,11 +4992,14 @@ def apply_local_update(
     *,
     install_base_dir: Path | None = None,
     skip_reload: bool = False,
+    force_reload: bool = False,
 ) -> dict[str, Any]:
     """Pull fast-forward updates from local Git repo when writable, else download from GitHub."""
+    if install_base_dir is None and (SCRIPT_DIR.parent / "install_meta.json").is_file():
+        install_base_dir = SCRIPT_DIR.parent
     meta = load_install_meta(install_base_dir)
     target_repo = (
-        (os.environ.get("CODEX_WORKER_UPDATE_REPO") or meta.get("repo") or DEFAULT_UPDATE_REPO)
+        (os.environ.get("CODEX_WORKER_UPDATE_REPO") or _installed_update_repo(meta))
         .strip()
     )
     target_branch = (
@@ -4942,6 +5021,7 @@ def apply_local_update(
             target_branch=target_branch,
             install_base_dir=install_base_dir,
             skip_reload=skip_reload,
+            force_reload=force_reload,
         )
 
     source_repo = Path(source_raw)
@@ -4982,10 +5062,9 @@ def apply_local_update(
         sys.executable,
         str(source_repo / "install.py"),
         "--skip-doctor",
-        *_infer_install_args(meta, install_base_dir),
+        *_infer_install_args(meta, install_base_dir, data_dir=data_dir,
+                             skip_reload=skip_reload, force_reload=force_reload),
     ]
-    if skip_reload:
-        install_cmd.append("--skip-reload")
     install_env = {**os.environ, "CODEX_WORKER_DATA_DIR": str(data_dir.resolve())}
     inst_proc = subprocess.run(
         install_cmd,
@@ -4997,16 +5076,9 @@ def apply_local_update(
         timeout=30,
         env=install_env,
     )
-    if inst_proc.returncode != 0:
-        detail = (inst_proc.stderr or inst_proc.stdout).strip() or f"exit {inst_proc.returncode}"
-        return {"ok": False, "error": f"install.py failed: {detail}"}
-
-    cache_path = data_dir / UPDATE_CACHE_FILENAME
-    if cache_path.is_file():
-        try:
-            cache_path.unlink()
-        except OSError:
-            pass
+    result = _update_install_result(inst_proc, data_dir, install_base_dir)
+    if not result["ok"]:
+        return result
 
     updated = bool(before_commit and after_commit and before_commit != after_commit)
     msg = (
@@ -5029,7 +5101,7 @@ def apply_local_update(
 def format_update_report(info: dict[str, Any]) -> str:
     """Format GitHub update check info as concise Markdown."""
     if not info.get("ok"):
-        return f"### Codex Worker Update Check Failed\n- Error: `{info.get('error')}`"
+        return f"### agy-codex-worker Update Check Failed\n- Error: `{info.get('error')}`"
 
     repo = info.get("repo") or DEFAULT_UPDATE_REPO
     branch = info.get("branch") or DEFAULT_UPDATE_BRANCH
@@ -5046,7 +5118,7 @@ def format_update_report(info: dict[str, Any]) -> str:
         status_line = f"**Up to date** on `{repo}@{branch}` (`{local_s}`)"
 
     lines = [
-        f"### Codex Worker Update Check (`{repo}@{branch}`)",
+        f"### agy-codex-worker Update Check (`{repo}@{branch}`)",
         f"- {status_line}",
     ]
     if info.get("latest_commit_message"):
@@ -5268,7 +5340,7 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
     parser.add_argument(
         "--no-panel-sync",
         action="store_true",
-        help="Do not sync live run progress to the Codex Worker MCP panel runs directory.",
+        help="Do not sync live run progress to the agy-codex-worker MCP panel runs directory.",
     )
     parser.add_argument(
         "--timeout",
@@ -5372,7 +5444,7 @@ def main() -> int:
     snapshots.add_argument("--rebuild-snapshot", action="store_true", help="Rebuild the snapshot from source data.")
 
     p_check_upd = subparsers.add_parser(
-        "check-update", help="Check GitHub for newer commits of codex-worker."
+        "check-update", help="Check GitHub for newer commits of agy-codex-worker."
     )
     p_check_upd.add_argument(
         "--force", action="store_true", help="Bypass the 6-hour local update check cache."

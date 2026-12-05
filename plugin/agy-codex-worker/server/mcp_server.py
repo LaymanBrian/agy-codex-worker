@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Stdio MCP server & MCP App host for codex-in-anti.
+"""Stdio MCP server & MCP App host for agy-codex-worker.
 
 Exposes:
 - Model + UI tools: `start_codex_task`, `open_codex_panel`
 - Model-only tools: `wait_codex_task`
 - App-only tools (zero model token overhead): `get_run_events`, `list_runs`, `cancel_run`
-- UI resource: `ui://codex-in-anti/app.html` (MIME `text/html;profile=mcp-app`)
+- UI resource: `ui://agy-codex-worker/app.html` (MIME `text/html;profile=mcp-app`)
 """
 
 from __future__ import annotations
@@ -36,7 +36,8 @@ from typing import Any
 
 SERVER_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SERVER_DIR.parent
-APP_URI = "ui://codex-in-anti/app.html"
+APP_URI = "ui://agy-codex-worker/app.html"
+MCP_SERVER_NAME = "agy-codex-worker_codex_worker"
 MAX_PERSISTED_RUNS = 100
 CONVERSATION_CACHE_TTL = 60.0
 LOCAL_TITLE_MISS_TTL = 2.0
@@ -218,7 +219,7 @@ def load_codex_run_module() -> Any:
                         mod.DEFAULT_SCHEMA = schema_path
                         break
                 return mod
-    raise FileNotFoundError("Could not locate codex_run.py for codex-in-anti MCP server.")
+    raise FileNotFoundError("Could not locate codex_run.py for agy-codex-worker MCP server.")
 
 
 codex_run = load_codex_run_module()
@@ -325,7 +326,7 @@ def load_app_html() -> str:
             except OSError:
                 continue
     return (
-        "<!doctype html><html><body><p>Codex Worker UI asset missing "
+        "<!doctype html><html><body><p>agy-codex-worker UI asset missing "
         "(expected assets/app.html).</p></body></html>"
     )
 
@@ -2028,7 +2029,14 @@ class RunManager:
         )
 
     def check_update(self, force: bool = False) -> dict[str, Any]:
-        info = codex_run.check_github_update(self.data_dir, force=force, install_base_dir=PLUGIN_ROOT)
+        install_base, data_dir = PLUGIN_ROOT, self.data_dir
+        if PLUGIN_ROOT.name == codex_run.LEGACY_PLUGIN_NAME and not PLUGIN_ROOT.exists():
+            migrated = PLUGIN_ROOT.with_name(codex_run.PLUGIN_NAME)
+            if (migrated / "install_meta.json").is_file():
+                install_base = migrated
+                if data_dir == codex_run.get_default_plugin_data_dir(codex_run.LEGACY_PLUGIN_NAME).resolve():
+                    data_dir = codex_run.get_default_plugin_data_dir().resolve()
+        info = codex_run.check_github_update(data_dir, force=force, install_base_dir=install_base)
         with self._lock:
             return {**info, **self._reload_status}
 
@@ -2066,12 +2074,27 @@ class RunManager:
     def apply_update(self, *, force_reload: bool = False, skip_reload: bool = False) -> dict[str, Any]:
         if not self._update_lock.acquire(blocking=False):
             return {"ok": False, "error": "An update is already in progress."}
+        cutover_pending = False
         try:
             with self._lock:
                 if self._reload_pending:
                     return {"ok": False, "error": "An MCP reload is already pending."}
-            result = codex_run.apply_local_update(self.data_dir, install_base_dir=PLUGIN_ROOT, skip_reload=True)
+                if PLUGIN_ROOT.name == codex_run.LEGACY_PLUGIN_NAME:
+                    if not force_reload:
+                        active, blocker = self._reload_blocker_locked()
+                        if blocker:
+                            status = self._set_reload_status_locked(deferred=True, active=active, message=blocker)
+                            return {"ok": False, "error": blocker, **status}
+                    # Unlike an in-place reinstall, cutover changes the active plugin registration.
+                    self._reload_pending = cutover_pending = True
+            result = codex_run.apply_local_update(
+                self.data_dir, install_base_dir=PLUGIN_ROOT, skip_reload=True, force_reload=force_reload,
+            )
             if not result.get("ok"):
+                if result.get("reload_deferred"):
+                    with self._lock:
+                        self._set_reload_status_locked(deferred=True, message=result.get("reload_message"))
+                        cutover_pending = False
                 return result
 
             csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
@@ -2079,13 +2102,14 @@ class RunManager:
             with self._lock:
                 if skip_reload or not csrf:
                     status = self._set_reload_status_locked(
-                        message="Refresh 'codex-in-anti_codex_worker' manually to load the new version.",
+                        message=f"Refresh '{MCP_SERVER_NAME}' manually to load the new version.",
                     )
                 else:
                     active, blocker = ([], None) if force_reload else self._reload_blocker_locked()
                     status = self._set_reload_status_locked(
                         pending=not blocker, deferred=bool(blocker), active=active, message=blocker,
                     )
+                cutover_pending = False
 
             if status["auto_reloading"]:
                 def delayed_reload() -> None:
@@ -2100,7 +2124,7 @@ class RunManager:
                         url = f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
                         req = urllib.request.Request(
                             url,
-                            data=json.dumps({"serverName": "codex-in-anti_codex_worker"}).encode("utf-8"),
+                            data=json.dumps({"serverName": MCP_SERVER_NAME}).encode("utf-8"),
                             headers={"Content-Type": "application/json", "x-codeium-csrf-token": csrf},
                             method="POST",
                         )
@@ -2129,6 +2153,9 @@ class RunManager:
                 result["message"] = f"{result.get('message', '')} {status['reload_message']}".strip()
             return result
         finally:
+            if cutover_pending:
+                with self._lock:
+                    self._reload_pending = False
             self._update_lock.release()
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
@@ -2197,7 +2224,7 @@ class RunManager:
 TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "start_codex_task",
-        "title": "Run Codex Worker",
+        "title": "Run agy-codex-worker",
         "description": (
             "Start a bounded OpenAI Codex CLI task in the background with whitelist config "
             "isolation and render a live Codex-style process timeline inline. Returns a run_id "
@@ -2273,7 +2300,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "Calling Antigravity conversation ID (pass your Conversation ID from "
-                        "<user_information>) so the Codex Worker panel binds this task to its "
+                        "<user_information>) so the agy-codex-worker panel binds this task to its "
                         "originating project and conversation."
                     ),
                 },
@@ -2287,7 +2314,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "wait_codex_task",
-        "title": "Wait for Codex Worker",
+        "title": "Wait for agy-codex-worker",
         "description": (
             "Wait for a Codex worker handoff. " + WAIT_RETRY_HINT
         ),
@@ -2316,9 +2343,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "open_codex_panel",
-        "title": "Codex Worker",
+        "title": "agy-codex-worker",
         "description": (
-            "Open the Codex Worker live monitor and run history viewer in the side pane or "
+            "Open the agy-codex-worker live monitor and run history viewer in the side pane or "
             "full-page view."
         ),
         "inputSchema": {
@@ -2339,8 +2366,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "ui": {"resourceUri": APP_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Codex Worker"},
-                    {"type": "global", "title": "Codex Worker"},
+                    {"type": "aux_pane", "title": "agy-codex-worker"},
+                    {"type": "global", "title": "agy-codex-worker"},
                 ]
             },
         },
@@ -2381,9 +2408,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "check_codex_update",
-        "title": "Check Codex Worker Update",
+        "title": "Check agy-codex-worker Update",
         "description": (
-            "Check GitHub (or git remote fallback) for newer commits of codex-worker, "
+            "Check GitHub (or git remote fallback) for newer commits of agy-codex-worker, "
             "using a 6-hour cache unless force=true."
         ),
         "inputSchema": {
@@ -2400,9 +2427,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "apply_codex_update",
-        "title": "Update Codex Worker",
+        "title": "Update agy-codex-worker",
         "description": (
-            "App-only tool: update and reinstall codex-worker (fast-forward pull from the local "
+            "App-only tool: update and reinstall agy-codex-worker (fast-forward pull from the local "
             "Git repo when writable, or download the latest GitHub archive automatically)."
         ),
         "inputSchema": {
@@ -2493,7 +2520,7 @@ class McpServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-in-anti", "version": "0.2.0"},
+                    "serverInfo": {"name": "agy-codex-worker", "version": "0.2.0"},
                 }
             elif method == "ping":
                 result = {}
@@ -2551,7 +2578,7 @@ class McpServer:
                     "resources": [
                         {
                             "uri": APP_URI,
-                            "name": "Codex Worker UI",
+                            "name": "agy-codex-worker UI",
                             "description": "Live Codex-style process timeline viewer",
                             "mimeType": "text/html;profile=mcp-app",
                         }
@@ -2708,7 +2735,7 @@ class McpServer:
                 "content": [
                     {
                         "type": "text",
-                        "text": f"Codex Worker panel ready ({len(runs)} recent runs).",
+                        "text": f"agy-codex-worker panel ready ({len(runs)} recent runs).",
                     }
                 ],
                 "structuredContent": payload,
@@ -2815,7 +2842,7 @@ def main() -> int:
             except Exception:
                 pass
 
-    parser = argparse.ArgumentParser(description="Codex Worker MCP App Server")
+    parser = argparse.ArgumentParser(description="agy-codex-worker MCP App Server")
     parser.add_argument(
         "--data-dir",
         default=str(codex_run.get_shared_runs_dir().parent),

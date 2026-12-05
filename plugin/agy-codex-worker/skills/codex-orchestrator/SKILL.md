@@ -10,13 +10,13 @@ description: >-
   `/codex-orchestrator` or asks for Codex orchestration.
 ---
 
-# Balanced Codex-First Orchestration: Planner + Codex Worker + Host Executor
+# Balanced Codex-First Orchestration: Planner + agy-codex-worker + Host Executor
 
-Delegate codebase exploration, edits, tests, and code review to Codex Worker. The main model owns user alignment, high-level routing and orchestration, and sign-off from the worker's handoff.
+Delegate codebase exploration, edits, tests, and code review to agy-codex-worker. The main model owns user alignment, high-level routing and orchestration, and sign-off from the worker's handoff.
 
 ## 0. Delegation Thresholds & Anti-Drift Rules
 
-1. **Codex Worker is the default for reading, editing, testing, and code review**:
+1. **agy-codex-worker is the default for reading, editing, testing, and code review**:
    - **MUST delegate to Codex (`[Codex]`)** whenever the task involves:
      - New feature/module implementation, performance optimization, UI/CSS overhaul, bug fixing, or refactoring;
      - Correctness-critical work or any workspace edit spanning **≥2 files** or **>20 changed lines** in total.
@@ -32,19 +32,19 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
    - **Host-only operations** Codex's sandbox cannot run (network installs `pip`/`npm`/`apt`/`curl`, `install.py`, `sudo`, Docker/KVM/QEMU/GPU/hardware, live browsers/servers, `git commit`/`push`, and host/E2E verification).
 3. **Anti-Drift Rule ("No Incremental Takeover")**:
    - Judge by the **total task scope**, not individual hunks — never break a large feature into several "small" direct edits in the main model to avoid invoking Codex.
-   - If a "small" direct edit turns out to touch more files or require deeper investigation than expected, stop and hand it off to Codex Worker immediately.
+   - If a "small" direct edit turns out to touch more files or require deeper investigation than expected, stop and hand it off to agy-codex-worker immediately.
 4. **Preserve `[Codex]` steps across Plan Mode → Execute handoffs**:
    - In Plan Mode, tag delegated exploration, editing, testing, and review as **`[Codex]`** steps that call `start_codex_task` + `wait_codex_task`. Preserve that routing during execution.
 5. **Stay Codex-First across follow-up turns & report transparently**:
    - Once `/codex-orchestrator` is active in a conversation, keep routing substantial follow-up features/fixes to Codex (reusing `session_id` for same-module iterations), while still handling tiny surgical touch-ups or host commands directly when faster.
-   - In the final summary, briefly distinguish **Codex Worker (`run_id=...`)** changes from **Main/Host** edits & verification.
+   - In the final summary, briefly distinguish **agy-codex-worker (`run_id=...`)** changes from **Main/Host** edits & verification.
 
 ## 1. Role Split & Routing Matrix
 
 | Role | Responsible For | Avoid / Guardrail |
 | :--- | :--- | :--- |
 | **Main Model** | User alignment, high-level orchestration, first waits, follow-up routing, handoff sign-off, trivial low-risk one-file edits (≤20 changed lines), and standalone throwaway scripts (≤80 lines) | Duplicate source reads or searches, direct takeover of delegated work |
-| **Codex Worker** | Codebase exploration, editing, test authoring and execution, offline builds, and code review | Network downloads, `sudo`, Docker/VM/hardware access, writing outside workspace |
+| **agy-codex-worker** | Codebase exploration, editing, test authoring and execution, offline builds, and code review | Network downloads, `sudo`, Docker/VM/hardware access, writing outside workspace |
 | **Default Executor (Dispatch & Host Ops)** | Calling `start_codex_task` and running **host-only** commands (network, installs, services, `git commit`/`push`, E2E/hardware) | Re-implementing `[Codex]` steps directly or bypassing Codex for non-trivial bug fixes |
 
 ## 2. Standard 4-Phase Workflow
@@ -68,13 +68,13 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
    - **Single bounded task or tightly coupled sequential follow-ups on the SAME module**: start implementation in a fresh session or fork from the audit as described above. Reuse the implementation worker's own `session_id` for related implementation turns (up to ~200K context).
 4. **Thin-Brief Rule.** Give each worker only the concise goal, path and scope constraints, and acceptance criteria, including required offline verification. Leave internal design and individual test cases to Codex.
 
-### Phase 2: Dispatch Codex Workers
-1. Call `call_mcp_tool` directly for `codex-in-anti_codex_worker` using the inline Quick Schemas in `AGENTS.md`. Never pre-read `codex-worker-mcp/SKILL.md` or `mcp/codex-in-anti_codex_worker/*.json`.
+### Phase 2: Dispatch agy-codex-workers
+1. Call `call_mcp_tool` directly for `agy-codex-worker_codex_worker` using the inline Quick Schemas in `AGENTS.md`. Never pre-read `codex-worker-mcp/SKILL.md` or `mcp/agy-codex-worker_codex_worker/*.json`.
 2. Dispatch according to the chosen topology.
    - Call `start_codex_task` with:
      - `prompt` follows the Thin-Brief Rule.
      - `cwd`: Absolute workspace path.
-     - `conversation_id`: Always pass your calling Antigravity `Conversation ID` from `<user_information>` so the Codex Worker panel binds the task to this exact project and conversation (even when multiple Antigravity conversations run concurrently).
+     - `conversation_id`: Always pass your calling Antigravity `Conversation ID` from `<user_information>` so the agy-codex-worker panel binds the task to this exact project and conversation (even when multiple Antigravity conversations run concurrently).
      - Use `mode: "read-only"` for exploration, code review, or checks that need no writes, and `mode: "write"` when edits or workspace writes are needed.
      - Optionally pass `conversation_title` for display, `worktree` for isolation, `persist` (defaults to `true`), `session_id` for same-module follow-ups, or `fork_from_session_id` for implementation from a completed, persisted read-only audit or warmup. A resumed session cannot create a new worktree or fork. The worker inactivity timeout defaults to 1200s.
      - Omit `model` because server config controls it. Choose `effort` explicitly and pass only `"medium"` or `"high"`. Omit it only to intentionally use the configured default.
@@ -115,7 +115,7 @@ Delegate codebase exploration, edits, tests, and code review to Codex Worker. Th
 ### Phase 4: Sign-Off (Main Model)
 1. Ask for a concise handoff with findings or changes, key decisions, verification results, and blockers. Check it against the original requirements and delegate any needed code review to Codex.
 2. Confirm all required host verifications passed with concrete observed output.
-3. Summarize the outcome, key decisions, observed verification results, and blockers in your own words. Attribute Codex Worker work by `run_id` and identify any Main/Host work.
+3. Summarize the outcome, key decisions, observed verification results, and blockers in your own words. Attribute agy-codex-worker work by `run_id` and identify any Main/Host work.
 
 ## 3. Practical Guardrails
 - **Avoid wasted sandbox retries**: Never ask Codex to run commands that require internet access, `sudo`, Docker/KVM/QEMU, or out-of-workspace writes — route those steps to `[Default Executor]`.

@@ -7,16 +7,16 @@ description: >-
   to delegate implementation or debugging work to Codex / GPT.
 ---
 
-# Codex Worker Delegation Skill
+# agy-codex-worker Delegation Skill
 
 Use this skill when Antigravity acts as the **orchestrator, code reviewer, and final verifier**, and delegates bounded execution tasks to OpenAI Codex CLI (`codex`).
 
 ## Core Architecture & Responsibilities
 
 1. **Prefer MCP App tools whenever available**:
-   - If the `codex-in-anti_codex_worker` MCP tools (`start_codex_task` + `wait_codex_task`) are present in your tool list, **always use them first** instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
+   - If the `agy-codex-worker_codex_worker` MCP tools (`start_codex_task` + `wait_codex_task`) are present in your tool list, **always use them first** instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
    - Start tasks via the CLI only when MCP is unavailable or in terminal-only workflows. Use the CLI for diagnostics or for background `wait` on an existing MCP run; `wait` does not start Codex.
-   - CLI runs via `codex_run.py` automatically stream live state to the shared Codex Worker MCP panel directory (pass `--no-panel-sync` to opt out).
+   - CLI runs via `codex_run.py` automatically stream live state to the shared agy-codex-worker MCP panel directory (pass `--no-panel-sync` to opt out).
 2. **Main agent owns orchestration, Code Review, and final verification**:
    - Antigravity designs the task, reviews diffs, performs Code Review, and verifies tests/checks before reporting completion.
    - Codex CLI acts strictly as an isolated, bounded execution worker (`exec` / `resume`), not as an autonomous reviewer replacing the main agent.
@@ -117,10 +117,11 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py check-update -
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py update
 ```
 
-The installer defers MCP reload while runs are active or their state is unreadable. Use
-`install.py --skip-reload` to copy files only, or `--force-reload` to reload despite the risk
-of interruption. Skip takes precedence over force. The MCP update tool exposes the same
-controls as `skip_reload` and `force_reload`.
+Same-name updates defer MCP reload while runs are active or their state is unreadable.
+An upgrade from `codex-in-anti` stops before cutover in that case; retry when the runs finish.
+Use `install.py --skip-reload` to skip the post-install refresh. `--force-reload` bypasses the
+active-run check and can interrupt work; `--skip-reload` still skips the refresh. The MCP
+update tool exposes the same controls as `skip_reload` and `force_reload`.
 
 ### 9. Wait for an Existing Run (`wait`)
 Replace the example ID with the active run ID. Use `py -3` instead of `python3` on Windows,

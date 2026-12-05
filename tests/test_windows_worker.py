@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "plugin" / "codex-in-anti" / "server"
+SERVER = ROOT / "plugin" / "agy-codex-worker" / "server"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(SERVER))
 
@@ -410,7 +410,7 @@ TEMP = 'D:\%LOCALAPPDATA% & temp'
             patch.object(worker.shutil, "which", return_value=str(node)),
         ):
             install.install_plugin(ROOT, plugins)
-        config = json.loads((plugins / "codex-in-anti" / "mcp_config.json").read_text(encoding="utf-8"))
+        config = json.loads((plugins / "agy-codex-worker" / "mcp_config.json").read_text(encoding="utf-8"))
         env = config["mcpServers"]["codex_worker"]["env"]
         self.assertEqual(env["CODEX_BIN"], str(shim))
         self.assertEqual(env["CODEX_WORKER_NODE_EXE"], str(node))
@@ -449,11 +449,12 @@ TEMP = 'D:\%LOCALAPPDATA% & temp'
                 "install.py", "--plugin-only", "--skip-doctor", "--skip-reload",
                 "--plugins-dir", str(plugins), "--codex-home", str(selected),
             ]),
+            patch.object(Path, "home", return_value=self.root / "home"),
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(install.main(), 0)
         installed = json.loads(
-            (plugins / "codex-in-anti" / "mcp_config.json").read_text(encoding="utf-8")
+            (plugins / "agy-codex-worker" / "mcp_config.json").read_text(encoding="utf-8")
         )
         self.assertEqual(installed["mcpServers"]["codex_worker"]["env"]["CODEX_HOME"], str(selected))
         self.assertTrue((selected / "worker.config.toml").is_file())

@@ -1,4 +1,4 @@
-# Worker configuration for `codex-in-anti`.
+# Worker configuration for `agy-codex-worker`.
 # Place at `$CODEX_HOME/worker.config.toml` (default: `~/.codex/worker.config.toml`).
 #
 # How `codex_run.py` uses this file:

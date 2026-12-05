@@ -1,0 +1,13 @@
+{
+  "name": "agy-codex-worker",
+  "displayName": "agy-codex-worker",
+  "version": "0.2.0",
+  "description": "Delegate tasks to OpenAI Codex CLI with agy-codex-worker and follow isolated runs live in Antigravity.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/LaymanBrian/agy-codex-worker",
+  "suggestedPrompts": [
+    "Delegate this module to agy-codex-worker and follow its live progress",
+    "Run a bounded Codex task in an isolated git worktree branch and review the diff",
+    "Open the agy-codex-worker panel to inspect recent runs and token usage"
+  ]
+}

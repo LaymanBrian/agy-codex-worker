@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform installer for codex-worker (Antigravity plugin, MCP server, and skills).
+"""Cross-platform installer for agy-codex-worker (Antigravity plugin, MCP server, and skills).
 
 Installs by default:
 1. The standalone `codex-worker` Antigravity skill into `$ANTIGRAVITY_SKILLS_DIR/codex-worker`.
-2. The `codex-in-anti` Antigravity MCP App plugin into `$ANTIGRAVITY_PLUGINS_DIR/codex-in-anti`
+2. The `agy-codex-worker` plugin into `$ANTIGRAVITY_PLUGINS_DIR/agy-codex-worker`
    (including `mcp_server.py`, `codex_run.py`, `handoff_schema.json`, `app.html`,
    `skills/codex-worker-mcp`, and `skills/codex-orchestrator`).
 3. The lightweight `worker.config.toml` into `$CODEX_HOME/worker.config.toml` (unless present).
@@ -26,9 +26,16 @@ import time
 import urllib.error
 import urllib.request
 from codecs import BOM_UTF8
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+PLUGIN_NAME = "agy-codex-worker"
+LEGACY_PLUGIN_NAME = "codex-in-anti"
+MCP_SERVER_NAME = f"{PLUGIN_NAME}_codex_worker"
+OWN_REPOS = {"laymanbrian/agy-codex-worker", "laymanbrian/codex-worker"}
 
 _LEGACY_MCP_HEADER = re.compile(r"\[\s*mcp_servers\s*\.\s*(computer-use|node_repl)\s*\]")
 _TOML_QUOTED_TEXT = re.compile(
@@ -40,7 +47,7 @@ _TOML_QUOTED_TEXT = re.compile(
 
 @lru_cache(maxsize=1)
 def _worker_helpers() -> dict[str, Any]:
-    script = Path(__file__).resolve().parent / "plugin" / "codex-in-anti" / "server" / "codex_run.py"
+    script = Path(__file__).resolve().parent / "plugin" / PLUGIN_NAME / "server" / "codex_run.py"
     return runpy.run_path(str(script))
 
 
@@ -50,7 +57,7 @@ def _worker_toml_parser() -> Callable[[bytes], dict[str, Any]]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Install the Antigravity codex-worker skill, MCP App plugin, and Codex worker profile."
+        description="Install the agy-codex-worker MCP App, standalone skill, and Codex worker profile."
     )
     parser.add_argument(
         "--force",
@@ -160,34 +167,46 @@ def detect_codex_bin(fallback_bin: str | None = None) -> str | None:
     return None
 
 
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _mcp_servers(path: Path) -> list[dict[str, Any]]:
+    servers = _read_json_object(path).get("mcpServers")
+    if not isinstance(servers, dict):
+        return []
+    return [servers[name] for name in ("codex_worker", MCP_SERVER_NAME, f"{LEGACY_PLUGIN_NAME}_codex_worker")
+            if isinstance(servers.get(name), dict)]
+
+
 def _load_existing_mcp_env(mcp_config_path: Path) -> dict[str, str]:
     """Read existing codex_worker env from installed mcp_config.json to preserve user pins."""
-    if not mcp_config_path.is_file():
-        return {}
-    try:
-        raw = json.loads(mcp_config_path.read_text(encoding="utf-8"))
-        env_raw = raw.get("mcpServers", {}).get("codex_worker", {}).get("env")
-        if isinstance(env_raw, dict):
-            return {str(k): str(v) for k, v in env_raw.items() if isinstance(k, str) and v is not None}
-    except Exception:
-        pass
+    for server in _mcp_servers(mcp_config_path):
+        if isinstance(env := server.get("env"), dict):
+            return {k: str(v) for k, v in env.items() if v is not None}
     return {}
 
 
-def _configured_data_dir(plugin_dir: Path) -> str | None:
+def _installed_mcp_command(plugin_dir: Path) -> str | None:
+    for name in ("mcp_config.json", "mcp.json", "plugin.json"):
+        for server in _mcp_servers(plugin_dir / name):
+            if isinstance(command := server.get("command"), str) and command.strip():
+                pin = Path(command).expanduser()
+                if pin.is_absolute() and pin.is_file():
+                    return str(pin)
+    return None
+
+
+def _configured_data_arg(plugin_dir: Path) -> str | None:
     """Read the installed server's data-dir argument, preferring a custom value over the template."""
     default_arg = None
     for name in ("mcp_config.json", "mcp.json", "plugin.json"):
-        try:
-            config = json.loads((plugin_dir / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        servers = config.get("mcpServers") if isinstance(config, dict) else None
-        if not isinstance(servers, dict):
-            continue
-        for server_name in ("codex_worker", "codex-in-anti_codex_worker"):
-            server = servers.get(server_name)
-            args = server.get("args") if isinstance(server, dict) else None
+        for server in _mcp_servers(plugin_dir / name):
+            args = server.get("args")
             if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                 continue
             for index in range(len(args) - 1, -1, -1):
@@ -206,14 +225,37 @@ def _configured_data_dir(plugin_dir: Path) -> str | None:
     return default_arg
 
 
-def _runtime_data_dir(plugin_dir: Path, configured: str | None, override: str | None) -> Path:
-    default = _worker_helpers()["get_shared_runs_dir"]().parent
-    plugin_data = Path(os.environ.get("PLUGIN_DATA") or default).expanduser()
+def _configured_data_env(plugin_dir: Path) -> str | None:
+    return _load_existing_mcp_env(plugin_dir / "mcp_config.json").get("CODEX_WORKER_DATA_DIR") or None
+
+
+def _configured_data_dir(plugin_dir: Path) -> str | None:
+    # The server parses --data-dir before using the worker's environment default.
+    return _configured_data_arg(plugin_dir) or _configured_data_env(plugin_dir)
+
+
+def _runtime_data_dir(
+    plugin_dir: Path, configured: str | None, override: str | None, *, host_default: bool = False,
+) -> Path:
+    helpers = _worker_helpers()
+    default = helpers["get_default_plugin_data_dir"](plugin_dir.name)
+    shared = helpers["get_shared_runs_dir"]().parent
+    plugin_data = default if host_default else Path(
+        os.environ.get("PLUGIN_DATA") or os.environ.get("CODEX_WORKER_DATA_DIR") or default,
+    ).expanduser()
     value = override or configured
     if value is None:
-        return default.resolve()
+        return (default if host_default else shared).resolve()
     expanded = value.replace("${PLUGIN_DATA}", str(plugin_data)).replace("${PLUGIN_ROOT}", str(plugin_dir.resolve()))
     return Path(expanded).expanduser().resolve()
+
+
+def _configured_runtime_dirs(plugin_dir: Path) -> set[Path]:
+    return {
+        _runtime_data_dir(plugin_dir, value, None, host_default=host)
+        for value in (_configured_data_arg(plugin_dir), _configured_data_env(plugin_dir)) if value
+        for host in (False, True)
+    }
 
 
 def build_mcp_config(
@@ -221,6 +263,7 @@ def build_mcp_config(
     codex_bin: str | None,
     *,
     existing_env: dict[str, str] | None = None,
+    existing_command: str | None = None,
     codex_home: Path | None = None,
     node_exe: str | None = None,
 ) -> dict:
@@ -230,10 +273,10 @@ def build_mcp_config(
     if not isinstance(server_cfg, dict):
         return cfg
 
-    # Pin the current Python interpreter (preserves miniconda/pyenv/venv Python 3.10+).
-    server_cfg["command"] = sys.executable or ("python" if os.name == "nt" else "python3")
+    # Preserve a usable interpreter pin, or use the Python running this installer.
+    server_cfg["command"] = existing_command or sys.executable or ("python" if os.name == "nt" else "python3")
 
-    env_block = dict(server_cfg.get("env") or {})
+    env_block = {**(server_cfg.get("env") or {}), **(existing_env or {})}
     # Force UTF-8 across all platforms (crucial on Windows CP936/GBK default code pages).
     env_block["PYTHONUTF8"] = "1"
     env_block["PYTHONIOENCODING"] = "utf-8"
@@ -255,7 +298,8 @@ def build_mcp_config(
         if installed_node:
             env_block["CODEX_WORKER_NODE_EXE"] = installed_node
     else:
-        py_bin_dir = str(Path(sys.executable).resolve().parent) if sys.executable else None
+        interpreter = Path(server_cfg["command"])
+        py_bin_dir = str(interpreter.resolve().parent) if interpreter.is_absolute() else None
         codex_bin_dir = str(Path(effective_codex_bin).parent) if effective_codex_bin else None
         std_dirs = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
 
@@ -263,9 +307,9 @@ def build_mcp_config(
             (codex_bin_dir and codex_bin_dir not in std_dirs)
             or (py_bin_dir and py_bin_dir not in std_dirs)
         )
-        if effective_codex_bin and needs_path:
+        if effective_codex_bin and (needs_path or env_block.get("CODEX_BIN")):
             env_block["CODEX_BIN"] = effective_codex_bin
-        if needs_path:
+        if needs_path and not env_block.get("PATH"):
             path_entries: list[str] = []
             for p in (
                 codex_bin_dir,
@@ -287,11 +331,368 @@ def build_mcp_config(
 
 
 def _parse_github_repo_slug(remote_url: str | None) -> str | None:
-    if not remote_url:
+    if not isinstance(remote_url, str) or not remote_url:
         return None
     text = remote_url.strip()
     m = re.search(r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$", text)
     return m.group(1) if m else None
+
+
+def _is_our_legacy_plugin(plugin_dir: Path) -> bool:
+    if not plugin_dir.is_dir() or plugin_dir.resolve() != plugin_dir:
+        return False
+    if _read_json_object(plugin_dir / "plugin.json").get("name") != LEGACY_PLUGIN_NAME:
+        return False
+    meta = _read_json_object(plugin_dir / "install_meta.json")
+    repo = meta.get("repo") or _parse_github_repo_slug(meta.get("remote_url"))
+    known_repo = isinstance(repo, str) and repo.strip().casefold() in OWN_REPOS
+    if repo and not known_repo:
+        return False
+    server_dir = plugin_dir / "server"
+    expected = server_dir / "mcp_server.py"
+    if not expected.is_file() or expected.resolve() != expected:
+        return False
+    config = _read_json_object(plugin_dir / "mcp_config.json").get("mcpServers")
+    server = config.get("codex_worker") if isinstance(config, dict) else None
+    args = server.get("args") if isinstance(server, dict) else None
+    if not isinstance(args, list) or not args or not isinstance(args[0], str):
+        return False
+    try:
+        script = Path(args[0].replace("${PLUGIN_ROOT}", str(plugin_dir))).expanduser()
+        matches_script = (plugin_dir / script).resolve() == expected
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not matches_script:
+        return False
+    return known_repo or any(
+        path.is_file() and path.resolve() == path
+        for path in (server_dir / "codex_run.py", server_dir / "handoff_schema.json")
+    )
+
+
+class CutoverDeferred(RuntimeError):
+    pass
+
+
+def _check_cutover_runs(data_dirs: set[Path]) -> None:
+    find_active_runs = _worker_helpers()["find_active_runs"]
+    blockers = []
+    for data_dir in sorted(data_dirs):
+        try:
+            active = find_active_runs(data_dir)
+        except OSError as exc:
+            blockers.append(f"{data_dir}: could not check run state ({exc})")
+            continue
+        if active:
+            blockers.append(f"{data_dir}: {', '.join(active)}")
+    if blockers:
+        raise CutoverDeferred(
+            "Legacy plugin migration deferred; active or unresolved runs in "
+            f"{'; '.join(blockers)}. Retry once the runs finish or their state is resolved."
+        )
+
+
+def _relocate_paths(value: Any, source: Path, target: Path) -> Any:
+    if isinstance(value, dict):
+        return {key: _relocate_paths(item, source, target) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_relocate_paths(item, source, target) for item in value]
+    if isinstance(value, str) and "\0" not in value and os.path.isabs(value):
+        relative = Path(os.path.normpath(value))
+        if relative.is_relative_to(source):
+            return str(target / relative.relative_to(source))
+    return value
+
+
+@dataclass
+class StagedLegacyData:
+    target: Path
+    files: Path
+    ledger_stamps: dict[Path, list[int] | None]
+
+
+def _stage_legacy_data(
+    source: Path, target: Path, staging: ExitStack, *, published_at: Path | None = None,
+    mark_migrated: bool = False, temp_parent: Path | None = None,
+) -> StagedLegacyData | None:
+    """Prepare migration files without changing either data root."""
+    if not source.is_dir() or source == target:
+        return None
+    helpers = _worker_helpers()
+    source_runs, runs = source / "runs", target / "runs"
+    if source_runs.resolve() != source_runs or runs.resolve() != runs:
+        raise ValueError(f"Cannot migrate a linked runs directory: {source} -> {target}")
+    if temp_parent is None:
+        temp_parent = next(parent for parent in target.parents if parent.is_dir())
+    temp = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".agy-data-", dir=temp_parent)))
+    incoming = temp / "incoming"
+    incoming.mkdir()
+    ledger = helpers["USAGE_LEDGER_FILENAME"]
+    ledger_stamps = {
+        root / name: helpers["_fingerprint"](root / name)
+        for root in (source, target) for name in (ledger, ".usage_ledger.generation")
+    }
+    if source_runs.is_dir():
+        staged_runs = incoming / "runs"
+        staged_runs.mkdir()
+        for run in sorted(source_runs.iterdir()):
+            dest = runs / run.name
+            if dest.exists() or dest.is_symlink() or not run.is_dir():
+                continue
+            if run.resolve() != run:
+                raise ValueError(f"Cannot migrate linked run directory: {run}")
+            staged = staged_runs / run.name
+            shutil.copytree(run, staged, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
+            for name in ("state.json", "summary.json"):
+                path = staged / name
+                if path.is_symlink():
+                    raise ValueError(f"Cannot migrate linked run state: {run / name}")
+                if path.is_file():
+                    helpers["atomic_write_json"](
+                        path, _relocate_paths(json.loads(path.read_bytes()), source, published_at or target), indent=None,
+                    )
+
+    if (source / ledger).is_file():
+        for name in (ledger, ".usage_ledger.append"):
+            if (target / name).is_file():
+                shutil.copy2(target / name, incoming / name)
+        helpers["merge_legacy_usage_ledger"](source, incoming)
+    marker = helpers["LEGACY_MIGRATION_MARKER"]
+    derived = {ledger, helpers["USAGE_SNAPSHOT_FILENAME"], ".usage_ledger.append", ".usage_ledger.generation", marker}
+    for entry in sorted(source.iterdir()):
+        dest = target / entry.name
+        if (entry.name not in derived and entry.suffix != ".lock" and not entry.is_symlink()
+                and entry.is_file() and not dest.exists() and not dest.is_symlink()):
+            shutil.copy2(entry, incoming / entry.name)
+    if mark_migrated:
+        helpers["atomic_write_json"](incoming / marker, {"source": str(source)})
+    return StagedLegacyData(target, incoming, ledger_stamps)
+
+
+def _lock_staged_data(changes: list[StagedLegacyData], stack: ExitStack, private_root: Path) -> None:
+    helpers = _worker_helpers()
+    for data in sorted(changes, key=lambda change: change.target):
+        # Existing servers coordinate through these locks. Do not create lock
+        # files or directories before the active-run check.
+        if not data.target.is_relative_to(private_root):
+            for name in (".usage_snapshot.lock", ".usage_ledger.lock"):
+                if (data.target / name).is_file():
+                    stack.enter_context(helpers["_usage_file_lock"](data.target, name))
+        for path, stamp in data.ledger_stamps.items():
+            if helpers["_fingerprint"](path) != stamp:
+                raise CutoverDeferred(f"Usage history changed while staging migration ({path}); retry the install.")
+
+
+@contextmanager
+def _publish_legacy_data(data: StagedLegacyData) -> Iterator[None]:
+    """Publish staged files and roll them back if any part of cutover fails."""
+    helpers = _worker_helpers()
+    target, incoming = data.target, data.files
+    ledger = helpers["USAGE_LEDGER_FILENAME"]
+    snapshot = helpers["USAGE_SNAPSHOT_FILENAME"]
+    marker = helpers["LEGACY_MIGRATION_MARKER"]
+    backup = incoming.with_name("backup")
+    backup.mkdir()
+
+    with ExitStack() as undo:
+        def ensure_dir(path: Path) -> None:
+            if not path.is_dir():
+                ensure_dir(path.parent)
+                path.mkdir()
+                undo.callback(path.rmdir)
+
+        def change_file(name: str, publish: Callable[[Path], Any]) -> None:
+            dest = target / name
+            if dest.exists() or dest.is_symlink():
+                original = backup / name
+                shutil.copy2(dest, original, follow_symlinks=False)
+                undo.callback(original.replace, dest)
+            else:
+                undo.callback(dest.unlink, missing_ok=True)
+            publish(dest)
+
+        ensure_dir(target)
+        staged_runs = incoming / "runs"
+        if staged_runs.is_dir():
+            runs = target / "runs"
+            ensure_dir(runs)
+            for staged in sorted(staged_runs.iterdir()):
+                dest = runs / staged.name
+                if not dest.exists() and not dest.is_symlink():
+                    staged.rename(dest)
+                    undo.callback(shutil.rmtree, dest)
+
+        replacing = {ledger, ".usage_ledger.generation"}
+        for staged in sorted(incoming.iterdir()):
+            if staged.name in {"runs", ".usage_ledger.append", marker}:
+                continue
+            dest = target / staged.name
+            if staged.name in replacing or not (dest.exists() or dest.is_symlink()):
+                change_file(staged.name, staged.replace)
+        if (incoming / ".usage_ledger.append").is_file():
+            # Renames can change ctime, so witness the ledger in its final location.
+            change_file(".usage_ledger.append", lambda _: helpers["_mark_ledger_append"](
+                target, helpers["_file_fingerprint"]((target / ledger).stat()),
+            ))
+        if (target / snapshot).exists():
+            change_file(snapshot, Path.unlink)
+        if (incoming / marker).is_file():
+            change_file(marker, (incoming / marker).replace)
+        yield
+        undo.pop_all()
+
+
+@dataclass
+class LegacyCutover:
+    plugin: Path | None
+    source_data: Path
+    check_dirs: set[Path]
+    configured_data_dir: str | None
+    data_moves: dict[Path, Path]
+    relocated_env: Path | None
+
+
+def _plan_legacy_cutover(plugin_dir: Path, override: str | None) -> LegacyCutover | None:
+    legacy = plugin_dir.with_name(LEGACY_PLUGIN_NAME)
+    if legacy.exists() or legacy.is_symlink():
+        if not _is_our_legacy_plugin(legacy):
+            print(f"  -> Warning: Leaving unrelated or unrecognized plugin at {legacy}; its data was not migrated.")
+            return None
+    else:
+        legacy = None
+
+    helpers = _worker_helpers()
+    default = helpers["get_default_plugin_data_dir"]
+    source, target = default(LEGACY_PLUGIN_NAME).resolve(), default().resolve()
+    marker = target / helpers["LEGACY_MIGRATION_MARKER"]
+    if legacy is None and (source == target or not source.is_dir() or marker.is_file()):
+        return None
+
+    roots = {source, target}
+    for value in (override, os.environ.get("CODEX_WORKER_DATA_DIR"), os.environ.get("PLUGIN_DATA")):
+        if value:
+            roots.add(_runtime_data_dir(plugin_dir, None, value))
+    configured = _configured_data_dir(plugin_dir)
+    roots.update(_configured_runtime_dirs(plugin_dir))
+    moves = {source: target}
+    relocated_env = None
+    if legacy is not None:
+        roots.update(_configured_runtime_dirs(legacy))
+
+        def record_move(path: Path) -> tuple[Path, str]:
+            if path.is_relative_to(source):
+                relative = path.relative_to(source)
+                destination = target / relative
+                argument = "${PLUGIN_DATA}" if not relative.parts else f"${{PLUGIN_DATA}}/{relative.as_posix()}"
+            elif path.is_relative_to(legacy):
+                relative = path.relative_to(legacy)
+                if not relative.parts:
+                    raise ValueError(f"Move the custom run data outside the legacy plugin directory: {path}")
+                destination = plugin_dir / relative
+                argument = f"${{PLUGIN_ROOT}}/{relative.as_posix()}"
+            else:
+                return path, str(path)
+            moves[path] = destination
+            roots.add(destination.resolve())
+            return destination, argument
+
+        legacy_arg = _configured_data_dir(legacy)
+        if legacy_arg and legacy_arg != "${PLUGIN_DATA}" and (
+            not configured or configured == "${PLUGIN_DATA}" or configured == legacy_arg
+        ):
+            legacy_custom = _runtime_data_dir(legacy, legacy_arg, None, host_default=True)
+            _, configured = record_move(legacy_custom)
+        env_root = _configured_data_env(legacy)
+        if env_root and not _configured_data_env(plugin_dir):
+            env_path = _runtime_data_dir(legacy, env_root, None, host_default=True)
+            destination, _ = record_move(env_path)
+            if destination != env_path:
+                relocated_env = destination
+    return LegacyCutover(legacy, source, roots, configured, moves, relocated_env)
+
+
+def _install_cutover(
+    repo_root: Path, plugin_dir: Path, cutover: LegacyCutover, *,
+    skills_dir: Path | None, codex_home: Path | None,
+    existing_env: dict[str, str], force_reload: bool,
+) -> Path:
+    plugins_dir = plugin_dir.parent
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as work:
+        temp_dir = Path(work.enter_context(tempfile.TemporaryDirectory(prefix=".agy-install-", dir=plugins_dir.parent)))
+        staged = temp_dir / PLUGIN_NAME
+        if plugin_dir.is_dir():
+            shutil.copytree(plugin_dir, staged, symlinks=True)
+        if cutover.relocated_env is not None:
+            existing_env = {**existing_env, "CODEX_WORKER_DATA_DIR": str(cutover.relocated_env)}
+        install_plugin(
+            repo_root, plugins_dir, skills_dir=skills_dir, codex_home=codex_home,
+            destination=staged, configured_data_dir=cutover.configured_data_dir, existing_env=existing_env,
+            existing_command=_installed_mcp_command(plugin_dir) or (
+                _installed_mcp_command(cutover.plugin) if cutover.plugin is not None else None
+            ),
+        )
+        if not force_reload:
+            _check_cutover_runs(cutover.check_dirs)
+
+        pending = []
+        for source, target in cutover.data_moves.items():
+            embedded = target.is_relative_to(plugin_dir)
+            data = _stage_legacy_data(
+                source, staged / target.relative_to(plugin_dir) if embedded else target, work,
+                published_at=target if embedded else None, temp_parent=temp_dir if embedded else None,
+                mark_migrated=source == cutover.source_data,
+            )
+            if data is not None:
+                pending.append(data)
+        _lock_staged_data(pending, work, staged)
+        if not force_reload:
+            _check_cutover_runs(cutover.check_dirs)
+        with ExitStack() as publication:
+            for data in pending:
+                publication.enter_context(_publish_legacy_data(data))
+            backup = _activate_cutover(staged, plugin_dir, cutover.plugin)
+    if backup is not None:
+        print(f"  -> Retired {LEGACY_PLUGIN_NAME}; plugin backup: {backup}")
+    return plugin_dir / "server" / "codex_run.py"
+
+
+def _activate_cutover(staged: Path, plugin_dir: Path, legacy_plugin: Path | None) -> Path | None:
+    backup_parent = plugin_dir.parent.parent
+    backup_path = None
+    previous_dir = previous = None
+    if plugin_dir.exists():
+        previous_dir = Path(tempfile.mkdtemp(prefix=".agy-previous-", dir=backup_parent))
+        previous = previous_dir / PLUGIN_NAME
+        try:
+            plugin_dir.rename(previous)
+        except OSError:
+            previous_dir.rmdir()
+            raise
+    try:
+        staged.rename(plugin_dir)
+        if legacy_plugin is not None:
+            backup = Path(tempfile.mkdtemp(prefix=".codex-in-anti-backup-", dir=backup_parent))
+            backup_path = backup / LEGACY_PLUGIN_NAME
+            try:
+                legacy_plugin.rename(backup_path)
+            except OSError:
+                backup.rmdir()
+                raise
+    except OSError as exc:
+        try:
+            if plugin_dir.exists():
+                plugin_dir.rename(staged)
+            if previous is not None:
+                previous.rename(plugin_dir)
+                previous_dir.rmdir()
+        except OSError as rollback:
+            recovery = f" Recover the previous plugin from {previous}." if previous and previous.exists() else ""
+            raise RuntimeError(f"Plugin cutover failed ({exc}); rollback failed ({rollback}).{recovery}") from exc
+        raise
+    if previous_dir is not None:
+        shutil.rmtree(previous_dir, ignore_errors=True)
+    return backup_path
 
 
 def _run_git_text(repo_root: Path, args: list[str]) -> str | None:
@@ -404,10 +805,20 @@ def install_plugin(
     *,
     skills_dir: Path | None = None,
     codex_home: Path | None = None,
+    destination: Path | None = None,
+    configured_data_dir: str | None = None,
+    existing_env: dict[str, str] | None = None,
+    existing_command: str | None = None,
 ) -> Path:
-    src_plugin = repo_root / "plugin" / "codex-in-anti"
-    target_plugin = plugins_dir / "codex-in-anti"
-    configured_data_dir = _configured_data_dir(target_plugin)
+    src_plugin = repo_root / "plugin" / PLUGIN_NAME
+    installed_plugin = plugins_dir / PLUGIN_NAME
+    target_plugin = destination or installed_plugin
+    if configured_data_dir is None:
+        configured_data_dir = _configured_data_dir(installed_plugin)
+    if existing_env is None:
+        existing_env = _load_existing_mcp_env(installed_plugin / "mcp_config.json")
+    if existing_command is None:
+        existing_command = _installed_mcp_command(installed_plugin)
 
     target_assets = target_plugin / "assets"
     target_skills_root = target_plugin / "skills"
@@ -423,10 +834,18 @@ def install_plugin(
     if configured_data_dir and configured_data_dir != "${PLUGIN_DATA}":
         server_args = template_cfg["mcpServers"]["codex_worker"]["args"]
         server_args[server_args.index("--data-dir") + 1] = configured_data_dir
-    existing_env = _load_existing_mcp_env(target_plugin / "mcp_config.json")
-    codex_bin = detect_codex_bin(fallback_bin=existing_env.get("CODEX_BIN"))
-    node_exe = None
-    if os.name == "nt" and codex_bin and Path(codex_bin).suffix.lower() in {".cmd", ".bat"}:
+    codex_bin = node_exe = None
+    if destination:
+        # A rename should not switch architectures or interpreters on the user.
+        for value in (os.environ.get("CODEX_BIN"), existing_env.get("CODEX_BIN")):
+            if value and (pin := Path(value).expanduser()).is_file():
+                codex_bin = str(pin.absolute())
+                break
+        if os.name == "nt":
+            node_exe = existing_env.get("CODEX_WORKER_NODE_EXE")
+    if codex_bin is None:
+        codex_bin = detect_codex_bin(fallback_bin=existing_env.get("CODEX_BIN"))
+    if os.name == "nt" and not node_exe and codex_bin and Path(codex_bin).suffix.lower() in {".cmd", ".bat"}:
         resolve_command = runpy.run_path(str(src_plugin / "server" / "codex_run.py"))["codex_command"]
         try:
             launcher = resolve_command(codex_bin)
@@ -437,7 +856,8 @@ def install_plugin(
             node_exe = launcher[0]
     # Keep the shim pin stable across npm upgrades. The GUI may need the installer's Node path.
     mcp_cfg = build_mcp_config(
-        template_cfg, codex_bin, existing_env=existing_env, codex_home=codex_home, node_exe=node_exe
+        template_cfg, codex_bin, existing_env=existing_env, existing_command=existing_command,
+        codex_home=codex_home, node_exe=node_exe,
     )
     (target_plugin / "mcp_config.json").write_text(
         json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -480,7 +900,7 @@ def install_plugin(
     return dest_codex_run
 
 
-def refresh_antigravity_mcp(server_name: str = "codex-in-anti_codex_worker") -> bool:
+def refresh_antigravity_mcp(server_name: str = MCP_SERVER_NAME) -> bool:
     """Best-effort hot-reload of the running MCP server via Antigravity Language Server."""
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not csrf:
@@ -591,44 +1011,67 @@ def main() -> int:
     install_both = not args.skill_only and not args.plugin_only
     do_skill = install_both or args.skill_only
     do_plugin = install_both or args.plugin_only
+    plugin_dir = plugins_dir.resolve() / PLUGIN_NAME
+    cutover = None
+    if do_plugin:
+        try:
+            cutover = _plan_legacy_cutover(plugin_dir, args.data_dir)
+            if cutover and not args.force_reload:
+                _check_cutover_runs(cutover.check_dirs)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"  -> Cannot migrate to {PLUGIN_NAME}: {exc}", file=sys.stderr)
+            return _worker_helpers()["LEGACY_CUTOVER_DEFERRED"] if isinstance(exc, CutoverDeferred) else 1
+
+    existing_env: dict[str, str] = {}
+    if do_plugin:
+        if cutover and cutover.plugin is not None:
+            existing_env = _load_existing_mcp_env(cutover.plugin / "mcp_config.json")
+        existing_env.update(_load_existing_mcp_env(plugin_dir / "mcp_config.json"))
     configured_home = args.codex_home or os.environ.get("CODEX_HOME")
-    if not configured_home and do_plugin:
-        existing_env = _load_existing_mcp_env(plugins_dir / "codex-in-anti" / "mcp_config.json")
-        configured_home = existing_env.get("CODEX_HOME")
+    configured_home = configured_home or existing_env.get("CODEX_HOME")
     codex_home = Path(configured_home or Path.home() / ".codex").expanduser().resolve()
 
     doctor_script: Path | None = None
     step = 1
     total_steps = (1 if do_skill else 0) + (1 if do_plugin else 0) + 1 + (0 if args.skip_doctor else 1)
 
-    if do_skill:
-        print(f"[{step}/{total_steps}] Installing standalone skill to {skills_dir / 'codex-worker'}")
-        doctor_script = install_skill(
-            repo_root, skills_dir, plugins_dir=plugins_dir if do_plugin else None
-        )
-        step += 1
-
     if do_plugin:
-        plugin_dir = plugins_dir / "codex-in-anti"
         configured_data_dir = _configured_data_dir(plugin_dir)
         print(
             f"[{step}/{total_steps}] Installing Antigravity MCP App plugin to {plugin_dir}"
         )
-        plugin_codex_run = install_plugin(
-            repo_root,
-            plugins_dir,
-            skills_dir=skills_dir if do_skill else None,
-            codex_home=codex_home if configured_home else None,
-        )
+        plugin_home = codex_home if configured_home else None
+        installed_skills = skills_dir.resolve() if do_skill else None
+        if cutover:
+            try:
+                doctor_script = _install_cutover(
+                    repo_root, plugin_dir, cutover, skills_dir=installed_skills, codex_home=plugin_home,
+                    existing_env=existing_env, force_reload=args.force_reload,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"  -> Cannot migrate to {PLUGIN_NAME}: {exc}", file=sys.stderr)
+                return _worker_helpers()["LEGACY_CUTOVER_DEFERRED"] if isinstance(exc, CutoverDeferred) else 1
+        else:
+            doctor_script = install_plugin(
+                repo_root, plugin_dir.parent, skills_dir=installed_skills, codex_home=plugin_home,
+                existing_env=existing_env,
+            )
         if not args.skip_reload and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip():
             if args.force_reload:
                 refresh_antigravity_mcp()
             else:
                 try:
-                    data_dir = _runtime_data_dir(
-                        plugin_dir, configured_data_dir or _configured_data_dir(plugin_dir), args.data_dir,
-                    )
-                    active = _worker_helpers()["find_active_runs"](data_dir)
+                    if cutover:
+                        _check_cutover_runs(cutover.check_dirs)
+                        active = []
+                    else:
+                        data_dirs = {_runtime_data_dir(
+                            plugin_dir, configured_data_dir or _configured_data_dir(plugin_dir), args.data_dir,
+                        )}
+                        if not args.data_dir:
+                            data_dirs.update(_configured_runtime_dirs(plugin_dir))
+                        find_active = _worker_helpers()["find_active_runs"]
+                        active = sorted({run_id for root in data_dirs for run_id in find_active(root)})
                 except (OSError, RuntimeError, ValueError) as exc:
                     print(f"  -> Warning: MCP refresh deferred: cannot check active runs ({exc}).")
                 else:
@@ -639,8 +1082,21 @@ def main() -> int:
                         )
                     else:
                         refresh_antigravity_mcp()
-        if doctor_script is None:
-            doctor_script = plugin_codex_run
+        if cutover and cutover.plugin is not None and args.skip_reload:
+            print(
+                f"  -> {LEGACY_PLUGIN_NAME} was retired and {PLUGIN_NAME} was installed. Automatic refresh was skipped. "
+                f"A refresh warning for {LEGACY_PLUGIN_NAME}_codex_worker from the old updater is expected. "
+                f"If needed, activate {PLUGIN_NAME} in Plugins Manager by reloading it."
+            )
+        elif cutover:
+            print(f"  -> If the new server is not listed yet, reload {PLUGIN_NAME} in Plugins Manager.")
+        step += 1
+
+    if do_skill:
+        print(f"[{step}/{total_steps}] Installing standalone skill to {skills_dir / 'codex-worker'}")
+        doctor_script = install_skill(
+            repo_root, skills_dir.resolve(), plugins_dir=plugin_dir.parent if do_plugin else None,
+        )
         step += 1
 
     target_profile = codex_home / "worker.config.toml"
@@ -664,7 +1120,7 @@ def main() -> int:
     print(f"[{step}/{total_steps}] Running `codex_run.py doctor`")
     env = os.environ.copy()
     if do_plugin:
-        plugin_env = _load_existing_mcp_env(plugins_dir / "codex-in-anti" / "mcp_config.json")
+        plugin_env = _load_existing_mcp_env(plugin_dir / "mcp_config.json")
         for key in ("CODEX_BIN", "CODEX_WORKER_NODE_EXE"):
             if key in plugin_env:
                 env[key] = plugin_env[key]
